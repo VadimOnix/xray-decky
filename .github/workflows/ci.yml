@@ -15,127 +15,107 @@ permissions:
   contents: read
 
 jobs:
-  prepare-frontend:
-    name: Prepare Frontend
+  frontend:
+    name: Frontend
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
       - uses: pnpm/action-setup@v6
         with:
           version: 9
       - uses: actions/setup-node@v7
         with:
-          node-version: '18'
+          node-version: '22'
           cache: 'pnpm'
-      - run: pnpm install
+      - name: Install dependencies
+        run: pnpm install --frozen-lockfile
+      - name: Lint (ESLint)
+        run: pnpm run lint:eslint
+      - name: Lint (Prettier)
+        run: pnpm run lint:prettier
+      - name: Typecheck (TypeScript)
+        run: pnpm run lint:ts
+      - name: Run tests
+        run: pnpm test
+      - name: Build and package (same staging as deploy/release)
+        run: ./scripts/package-local.sh
+      - name: Verify package contents
+        run: |
+          NAME=$(node -p "require('./package.json').name")
+          VERSION=$(node -p "require('./package.json').version")
+          ZIP="${NAME}-v${VERSION}.zip"
+          test -f "$ZIP" || (echo "$ZIP was not produced" && exit 1)
+          # A root backend/ dir makes the Decky CLI assume a custom-backend
+          # Docker build; py_modules/backend/ (the Python package) is fine.
+          test ! -d backend || (echo "::error::repo has a root backend/ dir again" && exit 1)
+          # Capture the listing once: chaining `unzip -l | grep -q` repeatedly
+          # is fine under sh, but under `bash -o pipefail` grep's early exit
+          # on match sends unzip a SIGPIPE (exit 141), which would flip the
+          # negative guard below and could false-fail the positive checks.
+          LISTING=$(unzip -l "$ZIP")
+          ! echo "$LISTING" | grep -q "${NAME}/backend/" \
+            || (echo "::error::${ZIP} has a top-level backend/ entry" && exit 1)
+          for f in dist/index.js main.py package.json plugin.json LICENSE \
+                   recover.sh py_modules/backend/__init__.py py_modules/backend/src/__init__.py \
+                   py_modules/backend/src/xray_version.json static/admin.html; do
+            echo "$LISTING" | grep -q "${NAME}/${f}" \
+              || (echo "Missing ${f} in ${ZIP}" && exit 1)
+          done
+          echo "Package contains all required files"
 
-  lint-frontend-eslint:
-    name: Lint Frontend (ESLint)
-    runs-on: ubuntu-latest
-    needs: prepare-frontend
-    steps:
-      - uses: actions/checkout@v7
-      - uses: pnpm/action-setup@v6
-        with:
-          version: 9
-      - uses: actions/setup-node@v7
-        with:
-          node-version: '18'
-          cache: 'pnpm'
-      - run: pnpm install
-      - run: pnpm run lint:eslint
-
-  lint-frontend-prettier:
-    name: Lint Frontend (Prettier)
-    runs-on: ubuntu-latest
-    needs: prepare-frontend
-    steps:
-      - uses: actions/checkout@v7
-      - uses: pnpm/action-setup@v6
-        with:
-          version: 9
-      - uses: actions/setup-node@v7
-        with:
-          node-version: '18'
-          cache: 'pnpm'
-      - run: pnpm install
-      - run: pnpm run lint:prettier
-
-  lint-frontend-ts:
-    name: Lint Frontend (TS Check)
-    runs-on: ubuntu-latest
-    needs: prepare-frontend
-    steps:
-      - uses: actions/checkout@v7
-      - uses: pnpm/action-setup@v6
-        with:
-          version: 9
-      - uses: actions/setup-node@v7
-        with:
-          node-version: '18'
-          cache: 'pnpm'
-      - run: pnpm install
-      - run: pnpm run lint:ts
-
-  test-frontend:
-    name: Test Frontend
+  backend:
+    name: Backend
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
-      - uses: pnpm/action-setup@v6
         with:
-          version: 9
-      - uses: actions/setup-node@v7
-        with:
-          node-version: '18'
-          cache: 'pnpm'
-      - run: pnpm install
-      - run: pnpm test
-
-  build-frontend:
-    name: Build Frontend
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v7
-      - uses: pnpm/action-setup@v6
-        with:
-          version: 9
-      - uses: actions/setup-node@v7
-        with:
-          node-version: '18'
-          cache: 'pnpm'
-      - run: pnpm install
-      - run: pnpm run build
-      - name: Verify dist/index.js exists
-        run: test -f dist/index.js
-
-  lint-backend:
-    name: Lint Backend
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v7
+          persist-credentials: false
       - uses: actions/setup-python@v7
         with:
           python-version: '3.11'
+          cache: 'pip'
+          cache-dependency-path: requirements-dev.txt
       - name: Install dependencies
         # From requirements-dev.txt (pinned) so CI and local runs agree — an
         # unpinned `pip install ruff` silently adopts new default rules.
         run: pip install -r requirements-dev.txt
       - name: Lint backend
         run: ruff check py_modules/ tests/ main.py conftest.py
+      - name: Run tests
+        run: pytest tests/
 
-  test-backend:
-    name: Test Backend
+  site:
+    name: Site
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
-      - uses: actions/setup-python@v7
         with:
-          python-version: '3.11'
+          persist-credentials: false
+      - uses: pnpm/action-setup@v6
+        with:
+          version: 9
+      - uses: actions/setup-node@v7
+        with:
+          node-version: '22'
+          cache: 'pnpm'
+          cache-dependency-path: site/pnpm-lock.yaml
       - name: Install dependencies
-        run: pip install -r requirements-dev.txt
-      - name: Run tests
-        run: pytest tests/
+        run: pnpm install --frozen-lockfile
+        working-directory: site
+      # astro check catches locale-dictionary type breakage (missing Dict keys)
+      # that a plain build would silently ship.
+      - name: Typecheck site
+        run: pnpm run check
+        working-directory: site
+      - name: Build site
+        run: pnpm build
+        working-directory: site
+      # SEO invariants over the built output: titles, hreflang, canonicals ==
+      # sitemap, JSON-LD version, donation addresses (rules: AGENTS.md).
+      - name: SEO surfaces — site invariants
+        run: node scripts/seo-check.mjs --site
 
   validate-plugin-structure:
     name: Validate Plugin Structure
@@ -146,6 +126,7 @@ jobs:
           # Tags are needed by the CHANGELOG check to exempt versions that
           # are already released.
           fetch-tags: true
+          persist-credentials: false
       - name: Check mandatory files
         run: |
           test -f plugin.json || (echo "plugin.json missing" && exit 1)
@@ -193,69 +174,3 @@ jobs:
             echo "::error::Run scripts/prepare-release.sh ${VERSION} to roll [Unreleased] into it."
             exit 1
           fi
-
-  package-plugin:
-    name: Package Plugin (dry run)
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v7
-      - uses: pnpm/action-setup@v6
-        with:
-          version: 9
-      - uses: actions/setup-node@v7
-        with:
-          node-version: '18'
-          cache: 'pnpm'
-      - run: pnpm install
-      - name: Build and package (same staging as deploy/release)
-        run: ./scripts/package-local.sh
-      - name: Verify package contents
-        run: |
-          NAME=$(node -p "require('./package.json').name")
-          VERSION=$(node -p "require('./package.json').version")
-          ZIP="${NAME}-v${VERSION}.zip"
-          test -f "$ZIP" || (echo "$ZIP was not produced" && exit 1)
-          # A root backend/ dir makes the Decky CLI assume a custom-backend
-          # Docker build; py_modules/backend/ (the Python package) is fine.
-          test ! -d backend || (echo "::error::repo has a root backend/ dir again" && exit 1)
-          # Capture the listing once: chaining `unzip -l | grep -q` repeatedly
-          # is fine under sh, but under `bash -o pipefail` grep's early exit
-          # on match sends unzip a SIGPIPE (exit 141), which would flip the
-          # negative guard below and could false-fail the positive checks.
-          LISTING=$(unzip -l "$ZIP")
-          ! echo "$LISTING" | grep -q "${NAME}/backend/" \
-            || (echo "::error::${ZIP} has a top-level backend/ entry" && exit 1)
-          for f in dist/index.js main.py package.json plugin.json LICENSE \
-                   recover.sh py_modules/backend/__init__.py py_modules/backend/src/__init__.py \
-                   py_modules/backend/src/xray_version.json static/admin.html; do
-            echo "$LISTING" | grep -q "${NAME}/${f}" \
-              || (echo "Missing ${f} in ${ZIP}" && exit 1)
-          done
-          echo "Package contains all required files"
-
-  store-build:
-    name: Store Build (Decky CLI)
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v7
-        with:
-          persist-credentials: false
-      - name: Download Decky CLI
-        run: |
-          mkdir /tmp/decky-cli
-          # Pin matches the CLI version the plugin store's build workflow (decky-plugin-database) uses
-          curl -f --retry 3 -L -o /tmp/decky-cli/decky \
-            "https://github.com/SteamDeckHomebrew/cli/releases/download/0.0.7/decky-linux-x86_64"
-          chmod +x /tmp/decky-cli/decky
-      - name: Build with Decky CLI (same as the plugin store)
-        run: sudo /tmp/decky-cli/decky plugin build -b -o /tmp/output -s directory .
-      - name: Verify store zip contents
-        run: |
-          ZIP=$(ls /tmp/output/*.zip)
-          echo "Built: $ZIP"
-          LISTING=$(unzip -l "$ZIP")
-          for f in py_modules/backend/src/importer.py static/admin.html \
-                   dist/index.js main.py plugin.json LICENSE recover.sh; do
-            echo "$LISTING" | grep -q "$f" || (echo "::error::store zip missing $f" && exit 1)
-          done
-          echo "Store zip contains all required files"

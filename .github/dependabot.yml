@@ -1,5 +1,5 @@
 # Dependabot configuration for automated dependency updates
-# https://docs.github.com/en/code-security/dependabot/dependabot-version-updates/configuration-options-for-the-dependabot.yml-file
+# https://docs.github.com/en/code-security/reference/supply-chain-security/dependabot-options-reference
 
 version: 2
 updates:
@@ -9,9 +9,69 @@ updates:
       interval: "weekly"
     open-pull-requests-limit: 5
     target-branch: master
+    cooldown:
+      default-days: 3
+    groups:
+      dev-minor-patch:
+        dependency-type: "development"
+        update-types:
+          - "minor"
+          - "patch"
+      prod-minor-patch:
+        dependency-type: "production"
+        update-types:
+          - "minor"
+          - "patch"
+
+  - package-ecosystem: "npm"
+    directory: "/site"
+    schedule:
+      interval: "weekly"
+    open-pull-requests-limit: 5
+    target-branch: master
+    cooldown:
+      default-days: 3
+    groups:
+      site-minor-patch:
+        patterns:
+          - "*"
+        update-types:
+          - "minor"
+          - "patch"
+
+  - package-ecosystem: "pip"
+    directory: "/"
+    schedule:
+      interval: "weekly"
+    open-pull-requests-limit: 5
+    target-branch: master
+    cooldown:
+      default-days: 3
+    groups:
+      # Keep ruff and pytest ungrouped per requirements-dev.txt:9-11 so linter
+      # rule changes and major test-runner upgrades land in dedicated PRs.
+      python-minor-patch:
+        patterns:
+          - "*"
+        exclude-patterns:
+          - "ruff"
+          - "pytest"
+        update-types:
+          - "minor"
+          - "patch"
 
   - package-ecosystem: "github-actions"
     directory: "/"
     schedule:
       interval: "weekly"
+    open-pull-requests-limit: 5
     target-branch: master
+    cooldown:
+      default-days: 3
+    groups:
+      actions-minor-patch:
+        patterns:
+          - "*"
+        update-types:
+          - "minor"
+          - "patch"

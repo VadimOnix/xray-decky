@@ -3,7 +3,7 @@ name: Deploy GitHub Pages
 on:
   push:
     branches: [master]
-    paths: ['site/**', '.github/workflows/pages.yml']
+    paths: ['site/**', 'package.json', 'CHANGELOG.md', '.github/workflows/pages.yml']
   workflow_dispatch:
 
 permissions:
@@ -13,13 +13,15 @@ permissions:
 
 concurrency:
   group: pages
-  cancel-in-progress: true
+  cancel-in-progress: false
 
 jobs:
   build:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
       - uses: pnpm/action-setup@v6
         with:
           version: 9

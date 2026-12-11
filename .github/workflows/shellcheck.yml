@@ -5,11 +5,13 @@ on:
     paths:
       - "scripts/**"
       - "*.sh"
+      - "defaults/recover.sh"
       - ".github/workflows/shellcheck.yml"
   pull_request:
     paths:
       - "scripts/**"
       - "*.sh"
+      - "defaults/recover.sh"
       - ".github/workflows/shellcheck.yml"
 
 permissions:
@@ -21,9 +23,7 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
-      - name: Run ShellCheck
-        uses: ludeeus/action-shellcheck@master
         with:
-          # Cover both scripts/ and the root deploy scripts.
-          scandir: "."
-          ignore_paths: node_modules dist
+          persist-credentials: false
+      - name: Run ShellCheck
+        run: shellcheck *.sh scripts/*.sh defaults/recover.sh
