@@ -13,7 +13,7 @@ Two halves, one plugin:
 
 ## Commands
 
-Package manager is **pnpm 9** (mandatory), Node.js 22+.
+Package manager is **pnpm 9** (mandatory), Node.js 22.22.2+ (current 22 LTS).
 
 ```bash
 pnpm install               # also required once per fresh git worktree

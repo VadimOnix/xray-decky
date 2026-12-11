@@ -10,20 +10,20 @@ importers:
     dependencies:
       '@decky/api':
         specifier: ^1.1.3
-        version: 1.2.0
+        version: 1.1.3
       qrcode.react:
         specifier: ^4.1.0
         version: 4.2.0(react@19.3.1)
       react-icons:
         specifier: ^5.3.0
-        version: 5.7.0(react@19.3.1)
+        version: 5.5.0(react@19.3.1)
     devDependencies:
       '@decky/rollup':
         specifier: ^1.0.2
         version: 1.0.2
       '@decky/ui':
         specifier: ^4.11.0
-        version: 4.16.5
+        version: 4.11.1
       '@eslint/js':
         specifier: ^9.39.5
         version: 9.39.5
@@ -184,17 +184,14 @@ packages:
     resolution: {integrity: sha512-gdkFe/Z4KU1q8Y5S3GYScXGcOnO56dgWwIs5+97Ij1VIKISItOIUlCXUq4VLbdnRclF+SSQ49sLsn3KeV111AA==}
     engines: {node: '>=20.19.0'}
 
-  '@decky/api@1.2.0':
-    resolution: {integrity: sha512-QT+kayqA32YQQNgGwqqoRZ2iAfmdyYa9BgCtpGojyPn/QdhGxG9Lu4+EVek9ZI2CC7ppWgvsoh+sOe1Hodzg4w==}
+  '@decky/api@1.1.3':
+    resolution: {integrity: sha512-XsPCZxfxk5I1UtylIUN3qaWQI31siQbKfbLIskkI5innEatY1m4NQqBv/6hwPaO9mKMbdqYpnh5PSJDeMEOOBA==}
 
   '@decky/rollup@1.0.2':
     resolution: {integrity: sha512-ixuHH3msw156ACbgWZi4hgccdzDBIuqYGOVja8sLX4lHFgaWUKji1vomDi7Dk1CamgjmKt+Dqf75Pezv2FB6Bw==}
 
-  '@decky/ui@4.16.5':
-    resolution: {integrity: sha512-3vefJUGf5eXW27H+TyU2seWQzJZB/I3/PJUNG6LfwNdvbjv6jCSAXkK+4A3ICT4c2BWjCVe+tZZf7JUq+ZDcfw==}
-
-  '@decky/ui@5.0.4':
-    resolution: {integrity: sha512-DAqNvxRCJRVymSIjSXoods3JO/H0d2o8+Xe9FP8GWvlXaoOUrkHs7mI2tpa5/tmrwTMIEnw5hFTNpzUMc2trgQ==}
+  '@decky/ui@4.11.1':
+    resolution: {integrity: sha512-+x+rJB0MBQSQGp0UpsRJ4BOv7zlHzcBPT76enopjGf56H41beR8VZua9F4upLtDgPku4Zh8z3uB53nFlvTilXQ==}
 
   '@eslint-community/eslint-utils@4.10.1':
     resolution: {integrity: sha512-cuadcxVFE8sDK6iWJbs8Sn0av2Nrh2QSGQhVlBW9AaAHqHwjWsZHT8LJ4hFGPh7ASBV2deFdM7H/DPjulmh8rg==}
@@ -1743,8 +1740,8 @@ packages:
   queue-microtask@1.2.3:
     resolution: {integrity: sha512-NuaNSa6flKT5JaSYQzJok04JzTL1CA6aGhv5rfLW3PgqA+M2ChpZQnAC8h8i4ZFkBS8X5RqkDBHA7r4hej3K9A==}
 
-  react-icons@5.7.0:
-    resolution: {integrity: sha512-LBLy340Rzqy6+/yVhZKT3B/QpP1BZaesGqasf09HPOBzRarcDIFH0WwXlXQfE7q7ipxK4MSiC5DIBWURCny6fw==}
+  react-icons@5.5.0:
+    resolution: {integrity: sha512-MEFcXdkP3dLo8uumGI5xN3lDFNsRtrjbOEKDLD7yv76v4wpnEq2Lt2qeHaQOr34I/wPN3s3+N08WkQ+CW37Xiw==}
     peerDependencies:
       react: '*'
 
@@ -2356,9 +2353,7 @@ snapshots:
 
   '@csstools/css-tokenizer@4.0.3': {}
 
-  '@decky/api@1.2.0':
-    dependencies:
-      '@decky/ui': 5.0.4
+  '@decky/api@1.1.3': {}
 
   '@decky/rollup@1.0.2':
     dependencies:
@@ -2375,9 +2370,7 @@ snapshots:
       tslib: 2.9.1
       typescript: 5.9.3
 
-  '@decky/ui@4.16.5': {}
-
-  '@decky/ui@5.0.4': {}
+  '@decky/ui@4.11.1': {}
 
   '@eslint-community/eslint-utils@4.10.1(eslint@9.39.5)':
     dependencies:
@@ -3974,7 +3967,7 @@ snapshots:
 
   queue-microtask@1.2.3: {}
 
-  react-icons@5.7.0(react@19.3.1):
+  react-icons@5.5.0(react@19.3.1):
     dependencies:
       react: 19.3.1
 

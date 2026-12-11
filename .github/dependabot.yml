@@ -12,8 +12,13 @@ updates:
     cooldown:
       default-days: 3
     groups:
+      # Keep eslint-plugin-react-hooks ungrouped until the 3 setState-in-effect
+      # sites (ServerPicker.tsx, usePluginPanelState.ts, index.tsx) are refactored
+      # for 7.1.x so weekly dev-minor-patch updates stay unblocked.
       dev-minor-patch:
         dependency-type: "development"
+        exclude-patterns:
+          - "eslint-plugin-react-hooks"
         update-types:
           - "minor"
           - "patch"

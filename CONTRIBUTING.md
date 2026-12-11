@@ -21,7 +21,7 @@ Thank you for your interest in contributing. This guide helps you set up a devel
 ## Prerequisites
 
 - **Steam Deck** (or SteamOS device) with internet
-- **PC** (macOS or Linux) with Node.js 22+, pnpm 9, and SSH client
+- **PC** (macOS or Linux) with Node.js 22.22.2+ (current 22 LTS), pnpm 9, and SSH client
 - Same LAN for PC and Deck (Wi‑Fi or Ethernet)
 
 ---
