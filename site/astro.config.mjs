@@ -18,6 +18,7 @@ export default defineConfig({
   // OG tags, JSON-LD) unreadable/ungreppable for SEO audits. Gzip/Brotli over the
   // wire recovers virtually all of the size difference anyway.
   compressHTML: false,
+  prefetch: true,
   integrations: [
     sitemap({
       i18n: {

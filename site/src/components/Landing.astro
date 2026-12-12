@@ -1,6 +1,5 @@
 ---
 import type { Dict } from '../i18n/types';
-import { withBase } from '../lib/urls';
 import Donate from './Donate.astro';
 
 interface Props {
@@ -254,5 +253,7 @@ const FEATURE_ICONS: string[] = [
   <Donate t={t} />
 </main>
 
-<script is:inline src={withBase('scripts/demo.js')} defer></script>
-<script is:inline src={withBase('scripts/donate.js')} defer></script>
+<script>
+  import '../scripts/demo';
+  import '../scripts/donate';
+</script>

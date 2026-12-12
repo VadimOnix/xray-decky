@@ -4,6 +4,7 @@ import { withBase, absoluteUrl } from '../lib/urls';
 import { localePrefixes, hreflangCodes, type Locale } from '../i18n/locales';
 import JsonLd from '../components/JsonLd.astro';
 import LangSwitcher from '../components/LangSwitcher.astro';
+import '../styles/main.css';
 
 interface Props {
   t: Dict;
@@ -86,8 +87,6 @@ const dir = locale === 'fa' ? 'rtl' : 'ltr';
     <meta property="og:image" content={ogImage} />
     <meta property="og:locale" content={ogLocale} />
     <meta name="twitter:card" content="summary_large_image" />
-
-    <link rel="stylesheet" href={withBase('styles/main.css')} />
 
     {isHome && <JsonLd t={t} canonical={enLandingCanonical} />}
   </head>

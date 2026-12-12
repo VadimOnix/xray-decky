@@ -1,7 +1,10 @@
 ---
 import Base from '../layouts/Base.astro';
 import { en } from '../i18n/en';
-import { withBase } from '../lib/urls';
+import changelogRaw from '../../../CHANGELOG.md?raw';
+import { RELEASE_URL, categoryClass, parseChangelog, renderInline } from '../lib/changelog';
+
+const entries = parseChangelog(changelogRaw);
 
 // Changelog has its own <title>/description — everything else (nav, footer,
 // stylesheet) reuses the shared EN dictionary via Base.astro.
@@ -10,7 +13,7 @@ const t = {
   seo: {
     title: 'Changelog — Xray Decky',
     description:
-      'Xray Decky changelog — every release of the Steam Deck proxy client, rendered live from the repository.',
+      'Xray Decky changelog — every release of the open-source VPN & proxy client for Steam Deck.',
   },
 };
 ---
@@ -22,20 +25,56 @@ const t = {
       <a href="https://github.com/VadimOnix/xray-decky/blob/master/CHANGELOG.md" target="_blank" rel="noopener"
         >CHANGELOG.md</a
       >
-      — this page always shows the current history.
+      — rendered statically on every update.
     </p>
   </header>
 
-  <main class="cl-wrap">
-    <p class="cl-loading" id="cl-loading">Loading the changelog</p>
-    <div class="cl-error" id="cl-error" hidden>
-      Couldn't load the changelog right now. Read it on
-      <a href="https://github.com/VadimOnix/xray-decky/blob/master/CHANGELOG.md" target="_blank" rel="noopener"
-        >GitHub</a
-      > instead.
+  <main id="main-content" class="cl-wrap">
+    <div class="cl-timeline" id="cl-timeline">
+      {entries.map((entry) => (
+        <article class={`cl-entry${entry.isLatest ? ' is-latest' : ''}${entry.isPre ? ' is-pre' : ''}`}>
+          <div class="cl-card">
+            <div class="cl-head">
+              <h2 class="cl-version">
+                {entry.isUnreleased ? (
+                  entry.version
+                ) : (
+                  <a
+                    href={`${RELEASE_URL}${encodeURIComponent(entry.version)}`}
+                    target="_blank"
+                    rel="noopener"
+                  >{`v${entry.version}`}</a>
+                )}
+              </h2>
+              {entry.date && <span class="cl-date">{entry.date}</span>}
+              {entry.isLatest && <span class="cl-tag cl-tag-latest">latest</span>}
+              {entry.isPre && <span class="cl-tag cl-tag-pre">pre-release</span>}
+            </div>
+            {entry.blocks.map((block) => {
+              if (block.type === 'category') {
+                return <span class={`cl-cat ${categoryClass(block.name)}`}>{block.name}</span>;
+              }
+              if (block.type === 'list') {
+                return (
+                  <ul>
+                    {block.items.map((item) => (
+                      <li set:html={renderInline(item)} />
+                    ))}
+                  </ul>
+                );
+              }
+              if (block.type === 'quote') {
+                return (
+                  <blockquote>
+                    <p set:html={renderInline(block.text)} />
+                  </blockquote>
+                );
+              }
+              return <p set:html={renderInline(block.text)} />;
+            })}
+          </div>
+        </article>
+      ))}
     </div>
-    <div class="cl-timeline" id="cl-timeline" hidden></div>
   </main>
-
-  <script is:inline src={withBase('scripts/changelog.js')} defer></script>
 </Base>
