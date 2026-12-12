@@ -37,5 +37,5 @@ Install the Xray Decky plugin with one click from Steam Deck Desktop Mode.
 ### Troubleshooting
 
 - **"Decky Loader plugins directory not found"**: Install Decky Loader first from [decky.xyz](https://decky.xyz)
-- **"Missing required tools"**: Run `sudo pacman -S curl unzip`
+- **"Missing required tools"**: SteamOS ships `curl` and `unzip` by default; on other Linux distros install them with your system package manager
 - **Permission denied**: Right-click the .desktop file → Properties → Permissions → enable "Is executable"

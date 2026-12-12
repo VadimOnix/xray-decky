@@ -113,6 +113,7 @@ def test_installer_rolls_back_previous_install_on_copy_failure(tmp_path: Path):
     good_zip = tmp_path / "good.zip"
     with zipfile.ZipFile(good_zip, "w") as zf:
         zf.writestr("xray-decky/plugin.json", '{"name":"broken-v2"}')
+        zf.writestr("xray-decky/main.py", "class Plugin: pass\n")
 
     fake_bin = tmp_path / "bin"
     fake_bin.mkdir()
@@ -168,6 +169,7 @@ def test_installer_installs_valid_zip_sets_recover_exec_and_cleans_tmpdir(tmp_pa
     good_zip = tmp_path / "good.zip"
     with zipfile.ZipFile(good_zip, "w") as zf:
         zf.writestr("xray-decky/plugin.json", '{"name":"new-v2"}')
+        zf.writestr("xray-decky/main.py", "class Plugin: pass\n")
         zf.writestr("xray-decky/recover.sh", "#!/bin/bash\necho ok\n")
 
     fake_bin = tmp_path / "bin"
@@ -217,13 +219,14 @@ def test_installer_installs_valid_zip_sets_recover_exec_and_cleans_tmpdir(tmp_pa
 
 
 def test_setup_decky_restart_rejects_unsafe_plugin_dir():
-    env = dict(os.environ)
-    env["DECK_PLUGINS_DIR"] = "/home/deck/bad dir,ALL"
-    res = subprocess.run(
-        ["bash", str(REPO_ROOT / "scripts" / "setup-decky-restart.sh")],
-        env=env,
-        capture_output=True,
-        text=True,
-    )
-    assert res.returncode != 0
-    assert "unsafe" in res.stderr.lower()
+    for bad in ("/home/deck/bad dir,ALL", "/home/deck/foo=bar", "relative/path", "/home/deck/../etc"):
+        env = dict(os.environ)
+        env["DECK_PLUGINS_DIR"] = bad
+        res = subprocess.run(
+            ["bash", str(REPO_ROOT / "scripts" / "setup-decky-restart.sh")],
+            env=env,
+            capture_output=True,
+            text=True,
+        )
+        assert res.returncode != 0, f"expected rejection for {bad!r}"
+        assert "unsafe" in res.stderr.lower()

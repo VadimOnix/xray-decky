@@ -52,47 +52,50 @@ echo "  routes and $TUN_IF cleaned up"
 pkill -x xray-core 2>/dev/null || true
 pkill -x sing-box 2>/dev/null || true
 rm -f /tmp/xray-config-*.json /tmp/singbox-config-*.json 2>/dev/null || true
-rm -f /tmp/xray-decky-0/*.json 2>/dev/null || true
+rm -f /tmp/xray-decky-0/*-config-*.json 2>/dev/null || true
 if [ -n "$TARGET_UID" ] && [ -d "/tmp/xray-decky-$TARGET_UID" ]; then
-  rm -f "/tmp/xray-decky-$TARGET_UID/"*.json 2>/dev/null || true
+  rm -f "/tmp/xray-decky-$TARGET_UID/"*-config-*.json 2>/dev/null || true
 fi
-if [ -d "$TARGET_HOME/homebrew/data/xray-decky/configs" ]; then
-  rm -f "$TARGET_HOME/homebrew/data/xray-decky/configs/"*.json 2>/dev/null || true
-fi
+for cfg_dir in \
+  "$TARGET_HOME/homebrew/data/xray-decky/configs" \
+  "$TARGET_HOME/homebrew/data/Xray Decky/configs" \
+  "${DECKY_PLUGIN_RUNTIME_DIR:+${DECKY_PLUGIN_RUNTIME_DIR}/configs}"; do
+  if [ -n "$cfg_dir" ] && [ -d "$cfg_dir" ]; then
+    rm -f "$cfg_dir/"*-config-*.json 2>/dev/null || true
+  fi
+done
 echo "  proxy core processes and temp configs cleaned up"
 
 # 4. Turn the desktop session's system proxy off (GNOME/GTK + KDE Plasma 5/6).
-#    Pass the desktop user's D-Bus session environment when running under sudo.
-BUS_ENV=()
+#    Pass HOME plus the desktop user's D-Bus session env under sudo (env_reset).
+USER_ENV=("HOME=$TARGET_HOME")
+HAS_DBUS=0
 if [ -n "$TARGET_UID" ] && [ -S "/run/user/$TARGET_UID/bus" ]; then
-  BUS_ENV=(
+  USER_ENV+=(
     "XDG_RUNTIME_DIR=/run/user/$TARGET_UID"
     "DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/$TARGET_UID/bus"
   )
+  HAS_DBUS=1
 fi
 
 if id "$TARGET_USER" >/dev/null 2>&1; then
   if command -v gsettings >/dev/null 2>&1; then
-    if [ "${#BUS_ENV[@]}" -gt 0 ]; then
-      sudo -u "$TARGET_USER" env "${BUS_ENV[@]}" \
-        gsettings set org.gnome.system.proxy mode none 2>/dev/null || true
-    else
-      sudo -u "$TARGET_USER" \
-        gsettings set org.gnome.system.proxy mode none 2>/dev/null || true
-    fi
+    sudo -u "$TARGET_USER" env "${USER_ENV[@]}" \
+      gsettings set org.gnome.system.proxy mode none 2>/dev/null || true
   fi
 
   for kw in kwriteconfig6 kwriteconfig5; do
     if command -v "$kw" >/dev/null 2>&1; then
-      sudo -u "$TARGET_USER" "$kw" --file "$TARGET_HOME/.config/kioslaverc" \
+      sudo -u "$TARGET_USER" env "${USER_ENV[@]}" \
+        "$kw" --file "$TARGET_HOME/.config/kioslaverc" \
         --group "Proxy Settings" --key ProxyType 0 2>/dev/null || true
       break
     fi
   done
 
-  if [ "${#BUS_ENV[@]}" -gt 0 ] && command -v dbus-send >/dev/null 2>&1; then
-    sudo -u "$TARGET_USER" env "${BUS_ENV[@]}" \
-      dbus-send --type=signal /KIO/Scheduler \
+  if [ "$HAS_DBUS" -eq 1 ] && command -v dbus-send >/dev/null 2>&1; then
+    sudo -u "$TARGET_USER" env "${USER_ENV[@]}" \
+      dbus-send --session --type=signal /KIO/Scheduler \
       org.kde.KIO.Scheduler.reparseSlaveConfiguration "string:" 2>/dev/null || true
   fi
 fi

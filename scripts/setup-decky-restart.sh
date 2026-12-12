@@ -18,7 +18,7 @@ set -euo pipefail
 PLUGIN_DIR="${DECK_PLUGINS_DIR:-/home/deck/homebrew/plugins}/xray-decky"
 SUDOERS_FILE="/etc/sudoers.d/zzz-decky-restart"
 
-if [[ "$PLUGIN_DIR" == *[[:space:]:,*?]* ]]; then
+if [[ ! "$PLUGIN_DIR" =~ ^/[A-Za-z0-9._/-]+$ ]] || [[ "$PLUGIN_DIR" == *"/../"* || "$PLUGIN_DIR" == *"/.." ]]; then
   echo "Error: PLUGIN_DIR contains characters unsafe for sudoers: ${PLUGIN_DIR}" >&2
   exit 1
 fi

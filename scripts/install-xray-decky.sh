@@ -24,8 +24,12 @@ readonly TARGET_USER
 readonly TARGET_HOME
 readonly PLUGINS_DIR="${TARGET_HOME}/homebrew/plugins"
 
-# Declare tmpdir globally so the EXIT trap always cleans it up after main() returns.
+# Declare state globally so the EXIT trap can roll back on failure/signals and
+# always remove tmpdir after main() returns.
 tmpdir=""
+backup_dir=""
+target_dir=""
+install_ok=1
 
 run_root() {
   if [[ "$(id -u)" -eq 0 ]]; then
@@ -36,11 +40,18 @@ run_root() {
 }
 
 cleanup() {
+  if [[ "${install_ok}" -eq 0 && -n "${backup_dir}" && -d "${backup_dir}" && -n "${target_dir}" ]]; then
+    err "Installation interrupted or failed; restoring previous plugin..."
+    run_root rm -rf "${target_dir:?}" 2>/dev/null || true
+    run_root cp -a "${backup_dir}" "${target_dir}" 2>/dev/null || true
+  fi
   if [[ -n "${tmpdir}" && -d "${tmpdir}" ]]; then
     rm -rf "${tmpdir}" 2>/dev/null || run_root rm -rf "${tmpdir}" 2>/dev/null || true
   fi
 }
 trap cleanup EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
 
 err() {
   echo "Error: $*" >&2
@@ -103,8 +114,8 @@ main() {
   fi
 
   local staged="${tmpdir}/extracted/${PLUGIN_NAME}"
-  if [[ ! -f "${staged}/plugin.json" ]]; then
-    err "Downloaded archive is missing ${PLUGIN_NAME}/plugin.json; leaving existing install untouched."
+  if [[ ! -f "${staged}/plugin.json" || ! -f "${staged}/main.py" ]]; then
+    err "Downloaded archive is missing ${PLUGIN_NAME}/plugin.json or main.py; leaving existing install untouched."
     exit "${EXIT_DOWNLOAD_FAILED}"
   fi
 
@@ -115,27 +126,19 @@ main() {
     chmod +x "${staged}/recover.sh"
   fi
 
-  local target="${PLUGINS_DIR}/${PLUGIN_NAME}"
-  local had_existing=0
-  if [[ -e "${target}" ]]; then
-    had_existing=1
+  target_dir="${PLUGINS_DIR}/${PLUGIN_NAME}"
+  if [[ -e "${target_dir}" ]]; then
     # Keep backup strictly inside tmpdir (outside PLUGINS_DIR so Decky never loads it).
-    run_root cp -a "${target}" "${tmpdir}/backup"
+    run_root cp -a "${target_dir}" "${tmpdir}/backup"
+    backup_dir="${tmpdir}/backup"
   fi
 
-  echo "Installing to ${target}..."
-  if ! (
-    run_root rm -rf "${target:?}" \
-      && run_root cp -a "${staged}" "${target}" \
-      && run_root chown -R "${TARGET_USER}:" "${target}"
-  ); then
-    err "Installation failed; restoring previous plugin..."
-    if [[ "${had_existing}" -eq 1 && -d "${tmpdir}/backup" ]]; then
-      run_root rm -rf "${target:?}" 2>/dev/null || true
-      run_root cp -a "${tmpdir}/backup" "${target}" 2>/dev/null || true
-    fi
-    exit 1
-  fi
+  echo "Installing to ${target_dir}..."
+  install_ok=0
+  run_root rm -rf "${target_dir:?}"
+  run_root cp -a "${staged}" "${target_dir}"
+  run_root chown -R "${TARGET_USER}:" "${target_dir}"
+  install_ok=1
 
   echo "Restarting plugin loader..."
   if command -v systemctl &>/dev/null; then
