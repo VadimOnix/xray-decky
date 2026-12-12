@@ -427,7 +427,7 @@ def test_deactivate_kill_switch_stops_supervisor_and_never_orphans_core(
 
     # Real sleeping fake core so we verify an actual OS process is never orphaned.
     fake_core = tmp_path / "sleep-core"
-    fake_core.write_text("#!/bin/sh\nsleep 30\n")
+    fake_core.write_text("#!/bin/sh\nexec sleep 30\n")
     fake_core.chmod(0o755)
     module.xray_manager.xray_binary_path = str(fake_core)
 
@@ -566,4 +566,33 @@ def test_unused_settings_rpcs_removed(plugin_module):
         "settings_setSetting",
     ):
         assert not hasattr(plugin_cls, name), f"{name} should be removed"
+
+
+def test_get_tun_mode_status_caches_unprivileged_check_across_polls(
+    plugin_module, monkeypatch
+):
+    module = plugin_module
+    plugin = module.Plugin()
+    calls = 0
+
+    async def fake_check(force=False):
+        nonlocal calls
+        calls += 1
+        module.tun_manager.last_check = 123.0
+        module.tun_manager.has_privileges = False
+        return {"hasPrivileges": False, "error": "no cap"}
+
+    monkeypatch.setattr(module.tun_manager, "check_privileges", fake_check)
+    module.tun_manager.last_check = None
+
+    async def scenario():
+        for _ in range(5):
+            st = await plugin.get_tun_mode_status()
+            assert st["hasPrivileges"] is False
+
+    asyncio.run(scenario())
+    # Must NOT re-check every poll even when hasPrivileges is False.
+    assert calls == 1
+    assert module.settings.getSetting("tunMode")["privilegeCheckAt"] > 0
+
 

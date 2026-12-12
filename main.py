@@ -1149,7 +1149,7 @@ class Plugin:
             }
         """
         try:
-            result = await tun_manager.check_privileges()
+            result = await tun_manager.check_privileges(force=True)
 
             # Update TUN mode preference with privilege status
             tun_pref = settings.getSetting("tunMode", {})
@@ -1175,6 +1175,9 @@ class Plugin:
         """
         Get TUN mode preference and status.
 
+        Re-checks privileges at most once per process startup or once per hour
+        and persists the timestamp so polling every 2 s never re-runs checks.
+
         Returns:
             {
                 'enabled': bool,
@@ -1188,13 +1191,20 @@ class Plugin:
             enabled = tun_pref.get("enabled", False)
             has_privileges = tun_pref.get("hasPrivileges", False)
 
-            # Check current privileges if not checked recently
             if (
-                not has_privileges
+                tun_manager.last_check is None
                 or tun_pref.get("privilegeCheckAt", 0) < time.time() - 3600
             ):
                 privilege_result = await tun_manager.check_privileges()
                 has_privileges = privilege_result.get("hasPrivileges", False)
+                tun_pref["hasPrivileges"] = has_privileges
+                tun_pref["privilegeCheckAt"] = int(time.time())
+                if "error" in privilege_result:
+                    tun_pref["privilegeError"] = privilege_result["error"]
+                else:
+                    tun_pref.pop("privilegeError", None)
+                settings.setSetting("tunMode", tun_pref)
+                settings.commit()
 
             tun_status = tun_manager.get_status()
             tun_interface = tun_status.get("tunInterface")
@@ -1241,8 +1251,8 @@ class Plugin:
         """
         async with self._get_connection_lock():
             try:
-                # Check privileges first
-                privilege_result = await tun_manager.check_privileges()
+                # Re-check privileges live on explicit user toggle.
+                privilege_result = await tun_manager.check_privileges(force=True)
                 has_privileges = privilege_result.get("hasPrivileges", False)
 
                 if enabled and not has_privileges:
@@ -1255,6 +1265,7 @@ class Plugin:
                 tun_pref = settings.getSetting("tunMode", {})
                 tun_pref["enabled"] = enabled
                 tun_pref["hasPrivileges"] = has_privileges
+                tun_pref["privilegeCheckAt"] = int(time.time())
                 if enabled:
                     tun_pref["lastEnabledAt"] = int(time.time())
                 else:
