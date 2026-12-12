@@ -90,6 +90,7 @@ jobs:
           mkdir -p bin
           mv /tmp/xray-extract/xray bin/xray-core
           chmod +x bin/xray-core
+          printf '%s\n' "$XRAY_VERSION" > bin/xray-core.version
 
           # geoip.dat & geosite.dat are included in the xray-core release zip
           # and are required for routing rules that use geoip:private / geosite:*
@@ -118,6 +119,7 @@ jobs:
           # binary — assert it landed so a future step reorder can't publish
           # a core-less zip.
           test -x "$PLUGIN_DIR/bin/xray-core" || (echo "::error::$PLUGIN_DIR/bin/xray-core missing or not executable after staging" && exit 1)
+          test -f "$PLUGIN_DIR/bin/xray-core.version" || (echo "::error::$PLUGIN_DIR/bin/xray-core.version missing after staging" && exit 1)
           test -f "$PLUGIN_DIR/bin/geoip.dat" || (echo "::error::$PLUGIN_DIR/bin/geoip.dat missing after staging" && exit 1)
           test -f "$PLUGIN_DIR/bin/geosite.dat" || (echo "::error::$PLUGIN_DIR/bin/geosite.dat missing after staging" && exit 1)
 

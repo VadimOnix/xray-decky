@@ -280,14 +280,25 @@ def test_stats_service_enabled():
     assert api_inbound["protocol"] == "dokodemo-door"
 
 
+def test_direct_outbound_uses_sockopt_domain_strategy():
+    config = _build(
+        {"protocol": "vless", "uuid": UUID, "address": "h.io", "port": 443}
+    )
+    direct = next(o for o in config["outbounds"] if o["tag"] == "direct")
+    assert direct["protocol"] == "freedom"
+    assert direct["settings"] == {}
+    assert direct["streamSettings"]["sockopt"]["domainStrategy"] == "UseIP"
+
+
 def test_tun_mode_adds_inbound_rule_and_sockopt():
     config = _build(
         {"protocol": "vless", "uuid": UUID, "address": "h.io", "port": 443},
         tun_mode=True,
         outbound_interface="wlan0",
     )
-    protocols = [i["protocol"] for i in config["inbounds"]]
-    assert "tun" in protocols
+    tun_inbound = next(i for i in config["inbounds"] if i["protocol"] == "tun")
+    assert tun_inbound["tag"] == "tun"
+    assert tun_inbound["settings"] == {"name": "xray0"}
     tun_rules = [
         r for r in config["routing"]["rules"] if r.get("inboundTag") == ["tun"]
     ]

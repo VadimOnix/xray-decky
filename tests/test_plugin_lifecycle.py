@@ -71,10 +71,18 @@ def plugin_module(monkeypatch, tmp_path):
         },
         make_active=True,
     )
-    # Create a fake executable xray binary so start doesn't complain.
+    # Create a fake executable xray binary + geo files + matching version stamp
+    # so unrelated lifecycle tests treat the core as up to date offline.
+    from backend.src import xray_downloader
+
     fake_xray = tmp_path / "xray-core"
     fake_xray.write_text("#!/bin/sh\n")
     fake_xray.chmod(0o755)
+    (tmp_path / "geoip.dat").write_text("geoip")
+    (tmp_path / "geosite.dat").write_text("geosite")
+    (tmp_path / xray_downloader.VERSION_STAMP_NAME).write_text(
+        f"{xray_downloader.pinned_version()}\n"
+    )
     module.xray_manager.xray_binary_path = str(fake_xray)
     return module
 
@@ -717,6 +725,262 @@ def test_connect_retries_xray_download_after_offline_boot_failure(
         await plugin._cancel_task_attr("_refresh_task")
 
     asyncio.run(scenario())
+
+
+def test_resolve_paths_prefer_pinned_version_over_stale_bundled(
+    plugin_module, tmp_path, monkeypatch
+):
+    module = plugin_module
+    from backend.src import singbox_downloader, xray_downloader
+
+    plugin_dir = tmp_path / "plugin"
+    runtime_dir = tmp_path / "rt"
+    monkeypatch.setenv("DECKY_PLUGIN_RUNTIME_DIR", str(runtime_dir))
+
+    # 1) Stale bundled xray-core vs up-to-date persistent xray-core -> pick persistent
+    bundled_bin = plugin_dir / "bin"
+    bundled_bin.mkdir(parents=True)
+    (bundled_bin / "xray-core").write_text("#!/bin/sh\n")
+    (bundled_bin / "xray-core").chmod(0o755)
+    (bundled_bin / "geoip.dat").write_text("a")
+    (bundled_bin / "geosite.dat").write_text("b")
+    (bundled_bin / xray_downloader.VERSION_STAMP_NAME).write_text("v26.3.27\n")
+
+    persist_bin = runtime_dir / "bin"
+    persist_bin.mkdir(parents=True)
+    (persist_bin / "xray-core").write_text("#!/bin/sh\n")
+    (persist_bin / "xray-core").chmod(0o755)
+    (persist_bin / "geoip.dat").write_text("a")
+    (persist_bin / "geosite.dat").write_text("b")
+    (persist_bin / xray_downloader.VERSION_STAMP_NAME).write_text(
+        f"{xray_downloader.pinned_version()}\n"
+    )
+
+    assert module._resolve_xray_path(plugin_dir) == str(persist_bin / "xray-core")
+
+    # 2) Neither matches pin, only bundled executable exists -> pick bundled (not missing path)
+    (persist_bin / "xray-core").unlink()
+    assert module._resolve_xray_path(plugin_dir) == str(bundled_bin / "xray-core")
+
+    # 3) Same for sing-box: stale bundled vs pinned persistent -> pick persistent
+    (bundled_bin / "sing-box").write_text("#!/bin/sh\n")
+    (bundled_bin / "sing-box").chmod(0o755)
+    (bundled_bin / singbox_downloader.VERSION_STAMP_NAME).write_text("v1.11.15\n")
+
+    (persist_bin / "sing-box").write_text("#!/bin/sh\n")
+    (persist_bin / "sing-box").chmod(0o755)
+    (persist_bin / singbox_downloader.VERSION_STAMP_NAME).write_text(
+        f"{singbox_downloader.pinned_version()}\n"
+    )
+    assert module._resolve_singbox_path(plugin_dir) == str(persist_bin / "sing-box")
+
+
+def test_ensure_binary_retries_persistent_dir_on_target_dir_error(
+    plugin_module, tmp_path, monkeypatch
+):
+    module = plugin_module
+    from backend.src import singbox_downloader, xray_downloader
+
+    plugin = module.Plugin()
+    ro_bin = tmp_path / "readonly-plugin" / "bin"
+    ro_bin.mkdir(parents=True)
+    persist_dir = module._persistent_xray_dir(module.PLUGIN_DIR)
+
+    # Xray retry on TARGET_DIR_ERROR
+    module.xray_manager.xray_binary_path = str(ro_bin / "xray-core")
+    xray_calls = []
+
+    def fake_ensure_xray(path: Path):
+        xray_calls.append(Path(path))
+        if Path(path).parent == ro_bin:
+            return {
+                "success": False,
+                "error": "read-only",
+                "errorCode": "TARGET_DIR_ERROR",
+            }
+        return {"success": True, "version": "v26.11.9", "path": str(path)}
+
+    monkeypatch.setattr(xray_downloader, "ensure_xray_binary", fake_ensure_xray)
+    res_xr = asyncio.run(plugin._ensure_xray_binary())
+    assert res_xr["success"] is True
+    assert xray_calls == [ro_bin / "xray-core", persist_dir / "xray-core"]
+    assert module.xray_manager.xray_binary_path == str(persist_dir / "xray-core")
+
+    # sing-box retry on TARGET_DIR_ERROR
+    module.singbox_manager.binary_path = str(ro_bin / "sing-box")
+    sb_calls = []
+
+    def fake_ensure_sb(path: Path):
+        sb_calls.append(Path(path))
+        if Path(path).parent == ro_bin:
+            return {
+                "success": False,
+                "error": "read-only",
+                "errorCode": "TARGET_DIR_ERROR",
+            }
+        return {"success": True, "version": "v1.14.9", "path": str(path)}
+
+    monkeypatch.setattr(singbox_downloader, "ensure_singbox_binary", fake_ensure_sb)
+    res_sb = asyncio.run(plugin._ensure_singbox_binary())
+    assert res_sb["success"] is True
+    assert sb_calls == [ro_bin / "sing-box", persist_dir / "sing-box"]
+    assert module.singbox_manager.binary_path == str(persist_dir / "sing-box")
+
+
+def test_connect_allows_offline_fallback_on_older_xray_binary(
+    plugin_module, tmp_path, monkeypatch
+):
+    module = plugin_module
+    from backend.src import xray_downloader
+
+    plugin = module.Plugin()
+    old_dir = tmp_path / "old-xray"
+    old_dir.mkdir()
+    old_bin = old_dir / "xray-core"
+    old_bin.write_text("#!/bin/sh\n")
+    old_bin.chmod(0o755)
+    (old_dir / "geoip.dat").write_text("g")
+    (old_dir / "geosite.dat").write_text("s")
+    (old_dir / xray_downloader.VERSION_STAMP_NAME).write_text("v26.3.27\n")
+    module.xray_manager.xray_binary_path = str(old_bin)
+
+    ensure_mock = AsyncMock(
+        return_value={"success": False, "error": "offline", "errorCode": "DOWNLOAD_FAILED"}
+    )
+    start_mock = AsyncMock(return_value={"success": True, "processId": 31337})
+    monkeypatch.setattr(plugin, "_ensure_xray_binary", ensure_mock)
+    monkeypatch.setattr(module.xray_manager, "generate_config", lambda *a: "/tmp/c.json")
+    monkeypatch.setattr(module.xray_manager, "start", start_mock)
+    monkeypatch.setattr(plugin, "_start_supervisor", lambda *a: None)
+
+    res = asyncio.run(plugin.toggle_connection(True))
+    assert res["success"] is True, res
+    assert res["status"] == "connected"
+    ensure_mock.assert_awaited_once()
+    start_mock.assert_awaited_once()
+
+
+def test_connect_refuses_pre_1_12_singbox_when_upgrade_fails_and_allows_compatible_offline(
+    plugin_module, tmp_path, monkeypatch
+):
+    module = plugin_module
+    from backend.src import singbox_downloader
+
+    module.profile_store.add(
+        {
+            "protocol": "hysteria2",
+            "core": "sing-box",
+            "password": "pw",
+            "address": "h2.example.com",
+            "port": 443,
+            "isValid": True,
+            "configType": "single",
+        },
+        make_active=True,
+    )
+    plugin = module.Plugin()
+    sb_dir = tmp_path / "sb"
+    sb_dir.mkdir()
+    sb_bin = sb_dir / "sing-box"
+    sb_bin.write_text("#!/bin/sh\n")
+    sb_bin.chmod(0o755)
+    module.singbox_manager.binary_path = str(sb_bin)
+
+    monkeypatch.setattr(
+        plugin,
+        "_ensure_singbox_binary",
+        AsyncMock(
+            return_value={
+                "success": False,
+                "error": "offline",
+                "errorCode": "DOWNLOAD_FAILED",
+            }
+        ),
+    )
+    start_mock = AsyncMock(return_value={"success": True, "processId": 888})
+    monkeypatch.setattr(module.singbox_manager, "generate_config", lambda *a: "/tmp/s.json")
+    monkeypatch.setattr(module.singbox_manager, "start", start_mock)
+    monkeypatch.setattr(plugin, "_start_supervisor", lambda *a: None)
+
+    # 1) Legacy cached v1.11.15 -> MUST refuse to start with actionable update message.
+    (sb_dir / singbox_downloader.VERSION_STAMP_NAME).write_text("v1.11.15\n")
+    res_legacy = asyncio.run(plugin.toggle_connection(True))
+    assert res_legacy["success"] is False
+    assert res_legacy["errorCode"] == ErrorCode.PROCESS_FAILED
+    assert "sing-box update required" in res_legacy["error"].lower()
+    start_mock.assert_not_awaited()
+
+    # 2) Compatible cached v1.12.0 -> warns and allows offline connect.
+    (sb_dir / singbox_downloader.VERSION_STAMP_NAME).write_text("v1.12.0\n")
+    res_compat = asyncio.run(plugin.toggle_connection(True))
+    assert res_compat["success"] is True, res_compat
+    assert res_compat["status"] == "connected"
+    start_mock.assert_awaited_once()
+
+
+def test_set_active_profile_refuses_pre_1_12_singbox_when_upgrade_fails(
+    plugin_module, tmp_path, monkeypatch
+):
+    module = plugin_module
+    from backend.src import singbox_downloader
+
+    sb_id = module.profile_store.add(
+        {
+            "protocol": "tuic",
+            "core": "sing-box",
+            "uuid": "a5a075d3-b3d5-4a03-b2e0-8a1f04b1cf75",
+            "password": "pw",
+            "address": "tuic.example.com",
+            "port": 443,
+            "isValid": True,
+            "configType": "single",
+        },
+        make_active=False,
+    )
+    plugin = module.Plugin()
+    sb_dir = tmp_path / "sb-switch"
+    sb_dir.mkdir()
+    sb_bin = sb_dir / "sing-box"
+    sb_bin.write_text("#!/bin/sh\n")
+    sb_bin.chmod(0o755)
+    (sb_dir / singbox_downloader.VERSION_STAMP_NAME).write_text("v1.11.15\n")
+    module.singbox_manager.binary_path = str(sb_bin)
+
+    monkeypatch.setattr(module.xray_manager, "generate_config", lambda *a: "/tmp/c.json")
+    monkeypatch.setattr(
+        module.xray_manager,
+        "start",
+        AsyncMock(return_value={"success": True, "processId": 100}),
+    )
+    monkeypatch.setattr(plugin, "_start_supervisor", lambda *a: None)
+    monkeypatch.setattr(
+        plugin,
+        "_ensure_singbox_binary",
+        AsyncMock(
+            return_value={
+                "success": False,
+                "error": "offline",
+                "errorCode": "DOWNLOAD_FAILED",
+            }
+        ),
+    )
+    sb_start = AsyncMock(return_value={"success": True, "processId": 200})
+    monkeypatch.setattr(module.singbox_manager, "start", sb_start)
+
+    async def scenario():
+        res_conn = await plugin.toggle_connection(True)
+        assert res_conn["success"] is True
+        active_before = module.profile_store.get_active_id()
+
+        res_switch = await plugin.set_active_profile(sb_id)
+        assert res_switch["success"] is False
+        assert res_switch["errorCode"] == ErrorCode.PROCESS_FAILED
+        assert "sing-box update required" in res_switch["error"].lower()
+        assert module.profile_store.get_active_id() == active_before
+        sb_start.assert_not_awaited()
+
+    asyncio.run(scenario())
+
 
 
 

@@ -124,20 +124,18 @@ def _entry(
 
 
 def _core_specs() -> List[Tuple[str, str, str, str]]:
-    return [
-        (
-            "xray-core",
-            "core",
-            xray_downloader.pinned_repo(),
-            xray_downloader.pinned_version(),
-        ),
-        (
-            "sing-box",
-            "core",
-            singbox_downloader.pinned_repo(),
-            singbox_downloader.pinned_version(),
-        ),
-    ]
+    specs: List[Tuple[str, str, str, str]] = []
+    xray_ver = xray_downloader.pinned_version()
+    if xray_ver:
+        specs.append(
+            ("xray-core", "core", xray_downloader.pinned_repo(), xray_ver)
+        )
+    singbox_ver = singbox_downloader.pinned_version()
+    if singbox_ver:
+        specs.append(
+            ("sing-box", "core", singbox_downloader.pinned_repo(), singbox_ver)
+        )
+    return specs
 
 
 async def _check_specs(

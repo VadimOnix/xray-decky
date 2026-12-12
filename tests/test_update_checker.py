@@ -168,3 +168,15 @@ def test_check_updates_fetches_in_parallel_preserving_order(monkeypatch):
     asyncio.run(scenario())
 
 
+def test_check_core_updates_skips_core_when_pin_missing(monkeypatch):
+    async def fake_fetch(_session, _repo):
+        return "v99.0.0"
+
+    monkeypatch.setattr(update_checker, "_fetch_latest_tag", fake_fetch)
+    monkeypatch.setattr(update_checker.xray_downloader, "pinned_version", lambda: None)
+
+    result = asyncio.run(update_checker.check_core_updates(session=object()))
+    assert [c["name"] for c in result] == ["sing-box"]
+
+
+

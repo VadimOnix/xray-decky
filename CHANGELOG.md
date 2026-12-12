@@ -32,9 +32,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `--proto-redir =http,https`, and `--max-redirs 5`.
 - Removed unused raw `SettingsManager` RPC methods from the plugin backend and
   capped stored profiles (500) and subscription names (128 characters).
+- Hardened the runtime `xray-core` and `sing-box` downloaders to fail closed on
+  missing or malformed version pins and SHA-256 checksums, enforce HTTPS-only
+  transfers (`--proto =https --proto-redir =https`, `--connect-timeout 15`,
+  explicit system CA bundle), require both `geoip.dat` and `geosite.dat` in
+  `xray-core` archives, and install binaries atomically via same-filesystem
+  staging and `os.replace()`.
 
 ### Changed
 
+- Updated pinned `xray-core` to `v26.11.9` and `sing-box` to `v1.14.9`, and
+  migrated `xray-core`'s `direct` (`freedom`) outbound `domainStrategy` to
+  `streamSettings.sockopt.domainStrategy`.
 - Excluded frontend source maps (`dist/*.map`) from packaged plugin archives
   and replaced the `react-icons` dependency with lightweight inline SVG icon
   components (`src/components/ui/icons.tsx`), significantly shrinking the
@@ -42,6 +51,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- Fixed cached `xray-core` and `sing-box` binaries staying pinned on older
+  versions across plugin updates by tracking sidecar `.version` stamps (with
+  binary `version` probe fallback), falling back to the persistent runtime
+  directory if a bundled `bin/` directory is read-only, allowing offline
+  fallback on an existing `xray-core` binary while refusing incompatible
+  pre-`1.12` `sing-box` binaries with an actionable update message.
+- Explicitly set `settings.name = "xray0"` on `xray-core`'s TUN inbound so
+  `xray-core v26.9.9+` / `v26.11.9` does not allocate a random `utun*`
+  interface name and break TUN routing.
 - Hardened shell scripts (`defaults/recover.sh`, `scripts/install-xray-decky.sh`,
   `scripts/Install-Xray-Decky.desktop`, and `scripts/setup-decky-restart.sh`):
   `recover.sh` now stops `sing-box`, purges temporary and persistent core

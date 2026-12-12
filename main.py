@@ -122,6 +122,7 @@ from backend.src.profile_store import ProfileStore
 from backend.src.latency import test_profiles
 from backend.src.stats import TrafficStats
 from backend.src.cert_utils import ensure_cert_key
+from backend.src import singbox_downloader, xray_downloader
 from aiohttp import web
 
 # Initialize SettingsManager
@@ -152,15 +153,31 @@ def _persistent_xray_dir(plugin_dir: Path) -> Path:
 # plugin's bin/ on reboot (immutable FS / atomic updates).
 def _resolve_xray_path(plugin_dir: Path) -> str:
     candidates = [
-        plugin_dir / "bin" / "xray-core",
-        _persistent_xray_dir(plugin_dir) / "xray-core",
+        plugin_dir / "bin" / xray_downloader.BINARY_NAME,
+        _persistent_xray_dir(plugin_dir) / xray_downloader.BINARY_NAME,
     ]
+    pinned = xray_downloader.pinned_version()
+    if pinned:
+        for candidate in candidates:
+            if (
+                xray_downloader.binary_present(candidate)
+                and xray_downloader.geo_files_present(candidate.parent)
+                and xray_downloader.installed_version(candidate) == pinned
+            ):
+                return str(candidate)
+    # Fallback: prefer an existing executable binary with geo files, else any
+    # existing executable binary so offline users keep a valid path.
     for candidate in candidates:
-        if candidate.exists():
+        if xray_downloader.binary_present(
+            candidate
+        ) and xray_downloader.geo_files_present(candidate.parent):
+            return str(candidate)
+    for candidate in candidates:
+        if xray_downloader.binary_present(candidate):
             return str(candidate)
     # Nothing present yet: point at the persistent location where xray-core will
     # be downloaded on startup (see Plugin._ensure_xray_binary).
-    return str(_persistent_xray_dir(plugin_dir) / "xray-core")
+    return str(_persistent_xray_dir(plugin_dir) / xray_downloader.BINARY_NAME)
 
 
 def _resolve_singbox_path(plugin_dir: Path) -> str:
@@ -169,13 +186,71 @@ def _resolve_singbox_path(plugin_dir: Path) -> str:
     bundled: downloaded into the persistent runtime dir on first use.
     """
     candidates = [
-        plugin_dir / "bin" / "sing-box",
-        _persistent_xray_dir(plugin_dir) / "sing-box",
+        plugin_dir / "bin" / singbox_downloader.BINARY_NAME,
+        _persistent_xray_dir(plugin_dir) / singbox_downloader.BINARY_NAME,
     ]
+    pinned = singbox_downloader.pinned_version()
+    if pinned:
+        for candidate in candidates:
+            if (
+                singbox_downloader.binary_present(candidate)
+                and singbox_downloader.installed_version(candidate) == pinned
+            ):
+                return str(candidate)
     for candidate in candidates:
-        if candidate.exists():
+        if singbox_downloader.is_compatible_singbox(candidate):
             return str(candidate)
-    return str(_persistent_xray_dir(plugin_dir) / "sing-box")
+    for candidate in candidates:
+        if singbox_downloader.binary_present(candidate):
+            return str(candidate)
+    return str(_persistent_xray_dir(plugin_dir) / singbox_downloader.BINARY_NAME)
+
+
+def _xray_is_up_to_date(binary_path: Path) -> bool:
+    """True if xray-core + geo files exist at binary_path and match the pinned version."""
+    pinned = xray_downloader.pinned_version()
+    return (
+        pinned is not None
+        and xray_downloader.binary_present(binary_path)
+        and xray_downloader.geo_files_present(binary_path.parent)
+        and xray_downloader.installed_version(binary_path) == pinned
+    )
+
+
+def _xray_offline_fallback_available(binary_path: Path) -> bool:
+    """True when an existing executable xray-core + geo files can be used offline."""
+    return xray_downloader.binary_present(
+        binary_path
+    ) and xray_downloader.geo_files_present(binary_path.parent)
+
+
+def _singbox_failure_message(
+    ensure_result: Dict[str, Any], protocol: str, binary_path: Path
+) -> Optional[str]:
+    """
+    Evaluate a failed sing-box ensure/upgrade attempt.
+
+    Returns None when a compatible (>= 1.12) local binary can be used offline
+    with a warning; otherwise returns an actionable error message refusing
+    missing or pre-1.12 legacy binaries.
+    """
+    if singbox_downloader.is_compatible_singbox(binary_path):
+        print(
+            "Xray Decky Plugin: sing-box upgrade failed "
+            f"({ensure_result.get('error', 'unknown error')}); "
+            f"continuing with existing compatible binary at {binary_path}"
+        )
+        return None
+    if singbox_downloader.binary_present(binary_path):
+        return (
+            "sing-box update required (connect to internet or unblock kill "
+            "switch and try again)"
+        )
+    return (
+        f"{protocol} needs the sing-box core, which could not be downloaded: "
+        f"{ensure_result.get('error', 'unknown error')}. "
+        "Check the network connection and try again."
+    )
 
 
 # Initialize XrayManager, TUNManager, KillSwitch, and SystemProxyManager
@@ -473,18 +548,29 @@ class Plugin:
 
     async def _ensure_xray_binary(self) -> Dict[str, Any]:
         """
-        Ensure the xray-core binary (and geo data files) exist, downloading them
-        if missing. Serialized under _binary_lock (never _connection_lock).
+        Ensure the xray-core binary (and geo data files) exist and match the
+        pinned version, downloading/upgrading if needed. Serialized under
+        _binary_lock (never _connection_lock).
         """
         async with self._get_binary_lock():
             try:
-                from backend.src.xray_downloader import ensure_xray_binary
-
                 binary_path = Path(xray_manager.xray_binary_path)
                 loop = asyncio.get_running_loop()
                 result = await loop.run_in_executor(
-                    None, ensure_xray_binary, binary_path
+                    None, xray_downloader.ensure_xray_binary, binary_path
                 )
+
+                if (
+                    not result.get("success")
+                    and result.get("errorCode") == "TARGET_DIR_ERROR"
+                ):
+                    fallback_path = (
+                        _persistent_xray_dir(PLUGIN_DIR) / xray_downloader.BINARY_NAME
+                    )
+                    if binary_path.parent != fallback_path.parent:
+                        result = await loop.run_in_executor(
+                            None, xray_downloader.ensure_xray_binary, fallback_path
+                        )
 
                 if result.get("success"):
                     # Re-point the manager at the actual binary location, which may
@@ -521,11 +607,11 @@ class Plugin:
         """
         async with self._get_binary_lock():
             try:
-                from backend.src.xray_downloader import download_xray
-
                 target_dir = _persistent_xray_dir(PLUGIN_DIR)
                 loop = asyncio.get_running_loop()
-                result = await loop.run_in_executor(None, download_xray, target_dir)
+                result = await loop.run_in_executor(
+                    None, xray_downloader.download_xray, target_dir
+                )
                 if result.get("success") and result.get("path"):
                     xray_manager.xray_binary_path = result["path"]
                     print(
@@ -542,18 +628,33 @@ class Plugin:
 
     async def _ensure_singbox_binary(self) -> Dict[str, Any]:
         """
-        Ensure the sing-box binary exists, downloading it on first use.
-        Serialized under _binary_lock (never _connection_lock).
+        Ensure the sing-box binary exists and matches the pinned version,
+        downloading/upgrading on first use or drift. Serialized under
+        _binary_lock (never _connection_lock).
         """
         async with self._get_binary_lock():
             try:
-                from backend.src.singbox_downloader import ensure_singbox_binary
-
                 binary_path = Path(singbox_manager.binary_path)
                 loop = asyncio.get_running_loop()
                 result = await loop.run_in_executor(
-                    None, ensure_singbox_binary, binary_path
+                    None, singbox_downloader.ensure_singbox_binary, binary_path
                 )
+
+                if (
+                    not result.get("success")
+                    and result.get("errorCode") == "TARGET_DIR_ERROR"
+                ):
+                    fallback_path = (
+                        _persistent_xray_dir(PLUGIN_DIR)
+                        / singbox_downloader.BINARY_NAME
+                    )
+                    if binary_path.parent != fallback_path.parent:
+                        result = await loop.run_in_executor(
+                            None,
+                            singbox_downloader.ensure_singbox_binary,
+                            fallback_path,
+                        )
+
                 if result.get("success"):
                     new_path = result.get("path")
                     if new_path:
@@ -882,13 +983,42 @@ class Plugin:
                     target.get("protocol", "vless")
                 )
                 if required_core == "sing-box":
-                    await self._ensure_singbox_binary()
+                    ensure_result = await self._ensure_singbox_binary()
+                    if not ensure_result.get("success"):
+                        err_msg = _singbox_failure_message(
+                            ensure_result,
+                            target.get("protocol", "this protocol"),
+                            Path(singbox_manager.binary_path),
+                        )
+                        if err_msg is not None:
+                            return create_error_response(
+                                ErrorCode.PROCESS_FAILED, err_msg
+                            )
                 else:
                     xray_task = getattr(self, "_xray_ensure_task", None)
+                    ensure_result: Any = {"success": True}
                     if xray_task is not None and not xray_task.done():
-                        await asyncio.shield(xray_task)
-                    elif not os.path.exists(xray_manager.xray_binary_path):
-                        await self._ensure_xray_binary()
+                        ensure_result = await asyncio.shield(xray_task)
+                    elif not _xray_is_up_to_date(Path(xray_manager.xray_binary_path)):
+                        ensure_result = await self._ensure_xray_binary()
+
+                    if isinstance(ensure_result, dict) and not ensure_result.get(
+                        "success"
+                    ):
+                        xray_path = Path(xray_manager.xray_binary_path)
+                        if _xray_offline_fallback_available(xray_path):
+                            print(
+                                "Xray Decky Plugin: xray-core upgrade failed "
+                                f"({ensure_result.get('error', 'unknown error')}); "
+                                f"continuing with existing binary at {xray_path}"
+                            )
+                        else:
+                            msg = (
+                                "xray-core binary could not be downloaded: "
+                                f"{ensure_result.get('error', 'unknown error')}. "
+                                "Check the network connection and try again."
+                            )
+                            return create_error_response(ErrorCode.PROCESS_FAILED, msg)
 
             async with self._get_connection_lock():
                 was_connected = (
@@ -1743,24 +1873,24 @@ class Plugin:
 
                             if not ensure_result.get("success"):
                                 protocol = config.get("protocol", "this protocol")
-                                msg = (
-                                    f"{protocol} needs the sing-box core, which could "
-                                    "not be downloaded: "
-                                    f"{ensure_result.get('error', 'unknown error')}. "
-                                    "Check the network connection and try again."
+                                err_msg = _singbox_failure_message(
+                                    ensure_result,
+                                    protocol,
+                                    Path(singbox_manager.binary_path),
                                 )
-                                async with self._get_connection_lock():
-                                    connection_state.set_error(
-                                        msg, ErrorCode.PROCESS_FAILED
+                                if err_msg is not None:
+                                    async with self._get_connection_lock():
+                                        connection_state.set_error(
+                                            err_msg, ErrorCode.PROCESS_FAILED
+                                        )
+                                    return create_error_response(
+                                        ErrorCode.PROCESS_FAILED, err_msg
                                     )
-                                return create_error_response(
-                                    ErrorCode.PROCESS_FAILED, msg
-                                )
                         else:
                             xray_task = getattr(self, "_xray_ensure_task", None)
                             xray_running = xray_task is not None and not xray_task.done()
-                            need_xray = xray_running or not os.path.exists(
-                                xray_manager.xray_binary_path
+                            need_xray = xray_running or not _xray_is_up_to_date(
+                                Path(xray_manager.xray_binary_path)
                             )
                             if need_xray:
                                 async def _ensure_or_wait_xray() -> Any:
@@ -1792,23 +1922,29 @@ class Plugin:
                                     ):
                                         self._pending_binary_task = None
 
-                                if (
-                                    isinstance(ensure_result, dict)
-                                    and not ensure_result.get("success")
-                                    and not os.path.exists(xray_manager.xray_binary_path)
-                                ):
-                                    msg = (
-                                        "xray-core binary could not be downloaded: "
-                                        f"{ensure_result.get('error', 'unknown error')}. "
-                                        "Check the network connection and try again."
-                                    )
-                                    async with self._get_connection_lock():
-                                        connection_state.set_error(
-                                            msg, ErrorCode.PROCESS_FAILED
+                                if isinstance(
+                                    ensure_result, dict
+                                ) and not ensure_result.get("success"):
+                                    xray_path = Path(xray_manager.xray_binary_path)
+                                    if _xray_offline_fallback_available(xray_path):
+                                        print(
+                                            "Xray Decky Plugin: xray-core upgrade failed "
+                                            f"({ensure_result.get('error', 'unknown error')}); "
+                                            f"continuing with existing binary at {xray_path}"
                                         )
-                                    return create_error_response(
-                                        ErrorCode.PROCESS_FAILED, msg
-                                    )
+                                    else:
+                                        msg = (
+                                            "xray-core binary could not be downloaded: "
+                                            f"{ensure_result.get('error', 'unknown error')}. "
+                                            "Check the network connection and try again."
+                                        )
+                                        async with self._get_connection_lock():
+                                            connection_state.set_error(
+                                                msg, ErrorCode.PROCESS_FAILED
+                                            )
+                                        return create_error_response(
+                                            ErrorCode.PROCESS_FAILED, msg
+                                        )
 
                     async with self._get_connection_lock():
                         # If Disconnect or teardown ran while the download was

@@ -247,7 +247,8 @@ class XrayManager:
         # Direct outbound for bypassing (private/LAN IPs - geoip:private)
         direct_outbound = {
             "protocol": "freedom",
-            "settings": {"domainStrategy": "UseIP"},
+            "settings": {},
+            "streamSettings": {"sockopt": {"domainStrategy": "UseIP"}},
             "tag": "direct",
         }
 
@@ -341,11 +342,13 @@ class XrayManager:
             )
 
             # TUN inbound — supported since xray-core v26.1.23.
-            # xray-core creates the TUN interface; no settings required.
+            # Explicitly set settings.name = "xray0" because xray-core v26.9.9+
+            # otherwise allocates a random utun* name via GetAvailableTunName().
             # System routing must still be set up externally (tun_manager).
             config["inbounds"].append(
                 {
                     "protocol": "tun",
+                    "settings": {"name": "xray0"},
                     "sniffing": sniffing,
                     "tag": "tun",
                 }
