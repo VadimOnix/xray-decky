@@ -33,8 +33,25 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Removed unused raw `SettingsManager` RPC methods from the plugin backend and
   capped stored profiles (500) and subscription names (128 characters).
 
+### Changed
+
+- Excluded frontend source maps (`dist/*.map`) from packaged plugin archives
+  and replaced the `react-icons` dependency with lightweight inline SVG icon
+  components (`src/components/ui/icons.tsx`), significantly shrinking the
+  release zip.
+
 ### Fixed
 
+- Hardened shell scripts (`defaults/recover.sh`, `scripts/install-xray-decky.sh`,
+  `scripts/Install-Xray-Decky.desktop`, and `scripts/setup-decky-restart.sh`):
+  `recover.sh` now stops `sing-box`, purges temporary and persistent core
+  configs, passes desktop D-Bus session variables under `sudo`, and supports
+  KDE Plasma 6 (`kwriteconfig6`) with KIO proxy reload; the installer validates
+  downloaded archives before modifying an existing install, rolls back cleanly
+  from a temporary backup on failure, fixes its `tmpdir` cleanup trap, and
+  handles `SUDO_USER`; the `.desktop` launcher keeps `/dev/tty` stdin for
+  `sudo` and pauses before closing; and `setup-decky-restart.sh` validates
+  sudoers rules with `visudo -c` before installing atomically.
 - Paused Quick Access Menu traffic-stats polling whenever the panel is closed
   (eliminating background `xray api statsquery` subprocess spawns during
   gameplay), serialized backend stats queries with a 1.5 s TTL cache and

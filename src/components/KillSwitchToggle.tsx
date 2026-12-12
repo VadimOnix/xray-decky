@@ -1,6 +1,6 @@
 import { FC, useState } from 'react';
 import { DialogButtonPrimary, Field, Toggle } from '@decky/ui';
-import { FaPowerOff } from 'react-icons/fa';
+import { FaPowerOff } from './ui/icons';
 import { HelpPopover } from './ui/HelpPopover';
 import type { DeactivateKillSwitchResponse, ToggleKillSwitchResponse } from '../services/api';
 import { t } from '../utils/i18n';

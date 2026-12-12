@@ -10,9 +10,14 @@ readonly EXIT_DECKY_MISSING=2
 readonly EXIT_DEPS_MISSING=3
 readonly EXIT_DOWNLOAD_FAILED=4
 
-TARGET_USER="${SUDO_USER:-$(id -un)}"
-TARGET_HOME="$(getent passwd "${TARGET_USER}" 2>/dev/null | cut -d: -f6 || true)"
-if [[ -z "${TARGET_HOME}" ]]; then
+if [[ -n "${SUDO_USER:-}" ]]; then
+  TARGET_USER="${SUDO_USER}"
+  TARGET_HOME="$(getent passwd "${TARGET_USER}" 2>/dev/null | cut -d: -f6 || true)"
+  if [[ -z "${TARGET_HOME}" ]]; then
+    TARGET_HOME="/home/${TARGET_USER}"
+  fi
+else
+  TARGET_USER="$(id -un)"
   TARGET_HOME="${HOME}"
 fi
 readonly TARGET_USER

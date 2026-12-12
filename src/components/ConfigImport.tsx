@@ -1,6 +1,6 @@
 import { FC } from 'react';
 import { ButtonItem, TextField } from '@decky/ui';
-import { FaSave } from 'react-icons/fa';
+import { FaSave } from './ui/icons';
 import { HelpPopover } from './ui/HelpPopover';
 import type { HelpTopic } from '../types/ui';
 import { t } from '../utils/i18n';
