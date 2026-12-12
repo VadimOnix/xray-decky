@@ -77,15 +77,15 @@ TUN آن **تمام** ترافیک سیستم را از طریق یک تونل �
 می‌کند اما ممکن است بازی‌ها و سرویس‌های سیستمی را در حالت گیمینگ پوشش
 ندهد.
 
-**راهنمای استفاده، رفع اشکال و موارد بیشتر:** [مستندات GitHub Pages](https://vadimonix.github.io/xray-decky/).
+**راهنمای استفاده، رفع اشکال و موارد بیشتر:** [مستندات GitHub Pages](https://vadimonix.github.io/xray-decky/fa/).
 
 ## توسعه
 
 ### پیش‌نیازها
 
-- Node.js v16.14+
+- Node.js 22.22.2+
 - pnpm v9 (اجباری)
-- Python 3.x
+- Python 3.11+
 - باینری xray-core
 
 ### راه‌اندازی
@@ -135,10 +135,13 @@ Xray Decky رایگان و متن‌باز است و در اوقات فراغت 
 
 ## مجوز
 
-MIT — به فایل LICENSE مراجعه کنید.
+MIT — به [LICENSE](LICENSE) و [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md) مراجعه کنید.
 
 ## منابع
 
+- [تغییرات (Changelog)](CHANGELOG.md)
+- [سیاست امنیتی](SECURITY.md)
+- [اعلان‌های شخص ثالث](THIRD_PARTY_NOTICES.md)
 - [Decky Loader](https://wiki.deckbrew.xyz/)
 - [xray-core](https://xtls.github.io/)
 - [مشخصات افزونه](./specs/001-xray-vless-decky/spec.md)

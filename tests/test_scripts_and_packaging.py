@@ -37,6 +37,7 @@ def test_stage_plugin_strips_sourcemaps_and_sets_recover_executable(tmp_path: Pa
         assert list((dest / "dist").rglob("*.map")) == []
         assert (dest / "static" / "import.js").is_file()
         assert (dest / "static" / "admin.js").is_file()
+        assert (dest / "THIRD_PARTY_NOTICES.md").is_file()
         recover_mode = stat.S_IMODE((dest / "recover.sh").stat().st_mode)
         assert recover_mode & 0o111, f"recover.sh must be executable, got {oct(recover_mode)}"
     finally:

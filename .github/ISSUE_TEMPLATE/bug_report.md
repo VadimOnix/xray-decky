@@ -27,9 +27,9 @@ What actually happened.
 
 ## Environment
 
-- **Plugin version:** (e.g. 0.3.0-alpha.1)
+- **Plugin version:** (e.g. 2.3.2)
 - **Decky Loader version:** (e.g. latest stable)
-- **SteamOS version:** (e.g. Stable 3.5)
+- **SteamOS version:** (e.g. Stable 3.6)
 - **Steam Deck model:** (OLED / LCD)
 
 ## Additional Context

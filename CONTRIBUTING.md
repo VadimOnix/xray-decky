@@ -12,7 +12,6 @@ Thank you for your interest in contributing. This guide helps you set up a devel
 - [5. Steam Deck: One-time sudo setup for watch deploy](#5-steam-deck-one-time-sudo-setup-for-watch-deploy)
 - [6. Deploy the plugin and run watch](#6-deploy-the-plugin-and-run-watch)
 - [Optional: CEF remote debugging](#optional-cef-remote-debugging)
-- [Optional: TUN mode development](#optional-tun-mode-development)
 - [Tests and linters](#tests-and-linters)
 - [Code and PR guidelines](#code-and-pr-guidelines)
 
@@ -68,7 +67,7 @@ pnpm install
 pnpm run build
 ```
 
-Optional: place the xray-core binary for local/testing (see [README](README.md#xray-core-binary-missing)):
+Optional: place the xray-core binary for local/testing (see [README](README.md#setup)):
 
 - Download from [Xray-core releases](https://github.com/XTLS/Xray-core/releases)
 - Put it in `bin/xray-core` and `chmod +x bin/xray-core`
@@ -141,8 +140,8 @@ This builds the frontend and syncs the plugin to `/home/deck/homebrew/plugins/xr
 pnpm run watch
 ```
 
-- Edit files in `src/` (and save). Rollup will rebuild and `deploy-sync.sh` will rsync to the Deck.
-- If step 5 was done, Decky will restart automatically and the next time you open Quick Access you’ll see the new UI.
+- Edit files in `src/` (and save). Rollup will rebuild on save; run `pnpm run deploy` (or `./deploy.sh`) to rsync to the Deck.
+- If step 5 was done, `DECK_RESTART=1 pnpm run deploy` restarts Decky automatically and the next time you open Quick Access you’ll see the new UI.
 - If you didn’t run the sudo setup, after each deploy either close and reopen Quick Access, or on the Deck run: `sudo systemctl restart plugin_loader`.
 
 More detail: [docs/DEVELOPMENT.md](docs/DEVELOPMENT.md) (SSH, CEF debugging, manual deploy).
@@ -158,12 +157,6 @@ To debug the plugin UI in Chrome DevTools on your PC:
 3. In the list, pick the Quick Access (or relevant) target and click **inspect**.
 
 See [docs/DEVELOPMENT.md](docs/DEVELOPMENT.md#cef-remote-debugging-ui-debugging) for more.
-
----
-
-## Optional: TUN mode development
-
-If you work on TUN mode, the Deck user needs NOPASSWD for `ip tuntap add/del`. See [INSTALLATION.md](INSTALLATION.md) (TUN Mode Privilege Setup). This is separate from the deploy/restart sudo rules above.
 
 ---
 
@@ -221,9 +214,9 @@ mechanical eslint/prettier fixes.
 | Build             | `pnpm run build` |
 | Test (frontend / backend) | `pnpm test` / `pytest tests/` |
 | Lint (frontend / backend) | `pnpm run lint && pnpm run lint:ts` / `ruff check py_modules/ tests/ main.py conftest.py` |
-| Deploy (build + sync) | `pnpm run deploy` |
-| Watch (build + sync on save, optional auto-restart) | `pnpm run watch` |
-| Sync only (no build) | `./deploy-sync.sh` |
+| Deploy (build + sync) | `pnpm run deploy` (or `./deploy.sh`) |
+| Watch (rebuild on save) | `pnpm run watch` |
+| Deploy + restart Decky | `DECK_RESTART=1 pnpm run deploy` |
 | One-time Deck sudo for watch | `scp scripts/setup-decky-restart.sh steamdeck:~/` then `ssh -t steamdeck "bash setup-decky-restart.sh"` |
 
 For more: [README](README.md), [Development & debugging](docs/DEVELOPMENT.md), [Installation (TUN etc.)](INSTALLATION.md).

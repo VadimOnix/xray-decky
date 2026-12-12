@@ -46,6 +46,22 @@ img { max-width: 100%; height: auto; display: block; }
 
 a { color: var(--accent-2); text-decoration: underline; text-decoration-color: rgba(127, 201, 247, 0.4); text-underline-offset: 0.16em; }
 a:hover { color: var(--accent-hover); text-decoration-color: currentColor; }
+:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; border-radius: 3px; }
+
+.skip-link {
+  position: fixed;
+  inset-block-start: -100px;
+  inset-inline-start: 1rem;
+  z-index: 100;
+  padding: 0.55rem 1rem;
+  border-radius: var(--radius-sm);
+  background: var(--accent);
+  color: #06121d;
+  font-weight: 700;
+  text-decoration: none;
+  box-shadow: var(--shadow-sm);
+}
+.skip-link:focus { inset-block-start: 0.75rem; color: #06121d; }
 
 h1, h2, h3 { color: var(--bright); margin-top: 0; line-height: 1.25; }
 h2 { font-size: clamp(1.5rem, 3.4vw, 2.1rem); letter-spacing: -0.01em; }
@@ -61,9 +77,9 @@ code {
 
 section { max-width: 1080px; margin: 0 auto; padding: 3.5rem 1.25rem; }
 
-/* ===== Scroll reveal ===== */
-.reveal { opacity: 0; transform: translateY(22px); transition: opacity 0.6s ease, transform 0.6s ease; }
-.reveal.is-in { opacity: 1; transform: none; }
+/* ===== Scroll reveal (progressive enhancement: visible when JS is off) ===== */
+.js .reveal { opacity: 0; transform: translateY(22px); transition: opacity 0.6s ease, transform 0.6s ease; }
+.js .reveal.is-in { opacity: 1; transform: none; }
 
 /* ===== Navigation ===== */
 .site-nav {
@@ -122,11 +138,6 @@ section { max-width: 1080px; margin: 0 auto; padding: 3.5rem 1.25rem; }
   gap: 2.5rem; align-items: center;
 }
 .hero-badge { margin: 0 0 0.9rem; color: var(--muted); font-size: 0.85rem; letter-spacing: 0.14em; text-transform: uppercase; display: flex; align-items: center; gap: 0.6rem; flex-wrap: wrap; }
-.badge-alpha {
-  display: inline-block; padding: 0.14rem 0.55rem; border-radius: 999px;
-  background: rgba(232, 179, 57, 0.14); border: 1px solid rgba(232, 179, 57, 0.5);
-  color: var(--amber); font-weight: 700; font-size: 0.72rem; letter-spacing: 0.16em;
-}
 .badge-stable {
   display: inline-block; padding: 0.14rem 0.55rem; border-radius: 999px;
   background: rgba(163, 207, 6, 0.12); border: 1px solid rgba(163, 207, 6, 0.45);
@@ -161,9 +172,10 @@ section { max-width: 1080px; margin: 0 auto; padding: 3.5rem 1.25rem; }
 .hero-stats span { color: var(--muted); font-size: 0.8rem; }
 
 /* ===== Demo scene ===== */
-.hero-demo { min-height: 340px; }
-/* The phone is anchored to this stage (the Deck), not the caption below. */
-.demo-stage { position: relative; }
+.hero-demo { margin: 0; min-height: 340px; }
+/* The phone is anchored to this stage (the Deck), not the caption below;
+   keep physical hardware coordinates LTR even on /fa/ RTL pages. */
+.demo-stage { position: relative; direction: ltr; }
 /* Clears the phone mockup, which hangs ~26px below the Deck. */
 .demo-caption { text-align: center; color: var(--muted); font-size: 0.82rem; margin: 2.6rem 0 0; }
 
@@ -390,7 +402,6 @@ section { max-width: 1080px; margin: 0 auto; padding: 3.5rem 1.25rem; }
   padding: 0.3rem 0.85rem; border-radius: 999px; font-size: 0.88rem; font-weight: 600;
   color: var(--accent-2); border: 1px solid rgba(102, 192, 244, 0.4); background: rgba(102, 192, 244, 0.08);
 }
-.proto-chip-soon { color: var(--violet); border-color: rgba(201, 166, 240, 0.4); background: rgba(201, 166, 240, 0.08); }
 .proto-note { color: var(--muted); font-size: 0.8rem; margin-left: auto; }
 
 /* ===== Features ===== */
@@ -454,7 +465,7 @@ section { max-width: 1080px; margin: 0 auto; padding: 3.5rem 1.25rem; }
 
 /* ===== Usage ===== */
 .usage-steps { display: grid; grid-template-columns: repeat(auto-fit, minmax(240px, 1fr)); gap: 1.2rem; }
-/* The guide page (Task 6) reuses this grid on a semantic <ol>/<li> pair for
+/* The guide page reuses this grid on a semantic <ol>/<li> pair for
    its numbered steps — strip the browser's default list markers/indent so
    only the .step-number circle shows a number. */
 ol.usage-steps { list-style: none; margin: 0; padding: 0; }
@@ -487,9 +498,8 @@ ol.usage-steps { list-style: none; margin: 0; padding: 0; }
 .faq-item summary:hover { background: rgba(102, 192, 244, 0.06); }
 .faq-item ul { margin: 0; padding: 0 1.3rem 1rem 2.2rem; }
 .faq-item li { margin-bottom: 0.3rem; font-size: 0.92rem; }
-/* Plain-prose FAQ answers (the 3 search-phrased entries from Task 6) use a
-   <p> instead of a <ul> — match the same right/bottom spacing, indented to
-   the summary's own left edge since there's no list marker to clear. */
+/* Plain-prose FAQ answers use a <p> instead of a <ul> — match the same
+   right/bottom spacing, indented to the summary's own left edge. */
 .faq-item p { margin: 0; padding: 0 1.3rem 1rem 1.1rem; font-size: 0.92rem; }
 
 /* ===== Footer ===== */
@@ -535,15 +545,6 @@ footer { border-top: 1px solid var(--line); background: rgba(23, 26, 33, 0.6); m
 .cl-hero p a { white-space: nowrap; }
 
 .cl-wrap { max-width: 760px; margin: 0 auto; padding: 2rem 1.25rem 4rem; }
-
-.cl-loading { color: var(--muted); text-align: center; padding: 3rem 0; }
-.cl-loading::after { content: '…'; animation: cl-dots 1.2s steps(4) infinite; }
-@keyframes cl-dots { 0% { content: ''; } 25% { content: '.'; } 50% { content: '..'; } 75% { content: '...'; } }
-
-.cl-error {
-  background: rgba(255, 107, 107, 0.08); border: 1px solid rgba(255, 107, 107, 0.35);
-  border-radius: var(--radius); padding: 1rem 1.25rem; color: var(--text);
-}
 
 .cl-timeline { position: relative; padding-left: 1.7rem; }
 .cl-timeline::before {
@@ -647,46 +648,17 @@ footer { border-top: 1px solid var(--line); background: rgba(23, 26, 33, 0.6); m
 /* ===== Reduced motion ===== */
 @media (prefers-reduced-motion: reduce) {
   :root { scroll-behavior: auto; }
-  .reveal { opacity: 1; transform: none; transition: none; }
+  .js .reveal { opacity: 1; transform: none; transition: none; }
   .qam-dot, .ph-orb { animation: none !important; }
-  .cl-loading::after { animation: none !important; }
   *, *::before, *::after { transition-duration: 0.01ms !important; animation-duration: 0.01ms !important; }
 }
 
 /* =====================================================================
-   RTL overrides (Task 7 — /fa/ pages, <html dir="rtl">)
-   =====================================================================
-   The `dir="rtl"` attribute (set in Base.astro for locale === 'fa') makes
-   the browser auto-mirror most of this stylesheet for free: `direction`
-   is inherited, so every flexbox `row` and CSS Grid track placement
-   already reverses on its own (nav, hero actions/stats, feature grid,
-   install-methods grid, usage-steps, footer links). Native <ul>/<ol>
-   marker position also follows `direction`.
-
-   What does NOT auto-mirror are physical `left`/`right`/`margin-left`/
-   `padding-left` declarations — those stay pinned to a physical side
-   regardless of `dir`. This block re-points the handful of such rules
-   that actually affect real (non-decorative) content: the protocol-strip
-   note, the bulleted/numbered lists in the panel/install/guide sections,
-   and the FAQ accordion (its list indent + its "+" toggle icon).
-
-   Deliberately left untouched: the animated Deck/phone hero mockup
-   (.deck, .qam, .phone, .ph-* — position/margin rules using left/right).
-   It is a literal illustration of the physical Steam Deck + a phone
-   propped against its corner, not a text-flow layout, so mirroring its
-   coordinates would misrepresent the hardware rather than improve
-   readability. The changelog page is EN-only (no /fa/changelog.html), so
-   its timeline styles (.cl-*) are out of scope here too. */
+   RTL overrides (/fa/ pages, <html dir="rtl">)
+   ===================================================================== */
 [dir="rtl"] {
-  /* Protocol strip: the trailing "Hysteria2 / TUIC run on sing-box…" note
-     is pushed to the end of the flex row via an auto margin — flip which
-     side absorbs the space now that the row's main-end is on the left. */
   .proto-note { margin-left: 0; margin-right: auto; }
 
-  /* Bulleted/numbered lists (install prerequisites & methods, the panel
-     spotlight's feature list, and the guide's reused .install-prereq) —
-     explicit padding-left indentation must become padding-right so the
-     RTL-flipped marker has room on the correct side. */
   .install-prereq ul,
   .install-method ol,
   .panel-list {
@@ -694,11 +666,7 @@ footer { border-top: 1px solid var(--line); background: rgba(23, 26, 33, 0.6); m
     padding-right: 1.2rem;
   }
 
-  /* FAQ answers: mirror the asymmetric padding (extra indent on the
-     marker side) left<->right. */
   .faq-item ul { padding: 0 2.2rem 1rem 1.3rem; }
   .faq-item p { padding: 0 1.1rem 1rem 1.3rem; }
-
-  /* FAQ "+" / "×" toggle icon sits at the row's trailing edge. */
   .faq-item summary::after { right: auto; left: 1.1rem; }
 }

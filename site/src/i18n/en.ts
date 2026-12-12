@@ -19,6 +19,8 @@ export const en = {
 
   nav: {
     ariaLabel: 'Main navigation',
+    skipToContent: 'Skip to content',
+    langAriaLabel: 'Language',
     features: 'Features',
     panel: 'Admin panel',
     install: 'Install',
@@ -39,8 +41,8 @@ export const en = {
     ctaGithub: 'View on GitHub',
     statsAriaLabel: 'Project facts',
     stats: [
-      { countup: 6, label: 'protocols supported' },
-      { countup: 199, label: 'backend tests' },
+      { countup: 7, label: 'protocols supported' },
+      { countup: 385, label: 'backend tests' },
       { value: 'EN·RU', label: 'two languages' },
       { value: 'MIT', label: 'license' },
     ],
@@ -49,9 +51,16 @@ export const en = {
     demo: {
       deckStatus: 'Disconnected',
       enableConnection: 'Enable connection',
+      killSwitch: 'Kill switch',
       phonePill: 'OFFLINE',
       phoneStatus: 'Disconnected',
       phoneSub: 'Proxy is idle',
+      connectingStatus: 'Connecting…',
+      connectingPill: 'CONNECTING',
+      connectingSub: 'Starting xray-core',
+      connectedStatus: 'Connected',
+      connectedPill: 'CONNECTED',
+      connectedSub: 'Traffic is routed through the proxy',
     },
     demoCaption: 'Quick Access on the Deck · admin panel on your phone — one tap to connect',
   },
@@ -66,7 +75,7 @@ export const en = {
   features: [
     {
       title: 'One-paste import',
-      html: 'Paste any <code>vless://</code>, <code>vmess://</code>, <code>trojan://</code>, <code>ss://</code>, <code>hysteria2://</code> or <code>tuic://</code> link, a subscription URL, its base64 body — or a whole sing-box JSON config.',
+      html: 'Paste any <code>vless://</code>, <code>vmess://</code>, <code>trojan://</code>, <code>ss://</code>, <code>socks://</code>, <code>hysteria2://</code> or <code>tuic://</code> link, a subscription URL, its base64 body — or a whole sing-box JSON config.',
     },
     {
       title: 'Subscriptions & server list',
@@ -94,7 +103,7 @@ export const en = {
     },
     {
       title: 'Resilient by design',
-      html: 'Process supervisor restarts a crashed core in seconds, routes are repaired after suspend, versions are pinned — and everything is covered by 199 backend tests.',
+      html: 'Process supervisor restarts a crashed core in seconds, routes are repaired after suspend, versions are pinned — and everything is covered by 385 backend tests.',
     },
   ],
 
@@ -182,11 +191,11 @@ export const en = {
     },
     {
       q: 'TUN mode not working',
-      html: "<ul><li>Ensure the plugin has the required privileges (see the repository's INSTALLATION.md)</li><li>Re-toggle TUN after a system update — SteamOS updates can wipe permissions</li></ul>",
+      html: '<ul><li>Xray Decky requests root privileges automatically through Decky Loader — no manual sudoers setup is needed</li><li>If privileges report missing after a SteamOS update, restart Decky Loader (<code>sudo systemctl restart plugin_loader</code>) and re-toggle TUN</li></ul>',
     },
     {
       q: 'Kill switch is blocking traffic',
-      html: '<ul><li>Reconnect the proxy — the kill switch releases automatically</li><li>Or press <b>Unblock traffic</b> in the plugin / admin panel</li><li>Worst case: <code>defaults/recover.sh</code> ships with the plugin and restores networking unconditionally</li></ul>',
+      html: '<ul><li>Reconnect the proxy — the kill switch releases automatically</li><li>Or press <b>Unblock traffic</b> in the plugin / admin panel</li><li>Worst case: run <code>sudo bash ~/homebrew/plugins/xray-decky/recover.sh</code> to restore networking unconditionally</li></ul>',
     },
     {
       q: "Can't open the admin panel from my phone",
@@ -194,7 +203,7 @@ export const en = {
     },
     {
       q: 'xray-core binary missing',
-      html: '<ul><li>The plugin re-downloads its pinned core automatically on next start</li><li>Offline? Download from <a href="https://github.com/XTLS/Xray-core/releases" target="_blank" rel="noopener">Xray-core releases</a> into <code>backend/out/</code></li></ul>',
+      html: '<ul><li>The plugin re-downloads its pinned core automatically on next start</li><li>Offline? Download from <a href="https://github.com/XTLS/Xray-core/releases" target="_blank" rel="noopener">Xray-core releases</a> and place <code>xray-core</code>, <code>geoip.dat</code> and <code>geosite.dat</code> in <code>~/homebrew/data/xray-decky/bin/</code> (or <code>~/homebrew/plugins/xray-decky/bin/</code>)</li></ul>',
     },
     {
       q: 'Does the Steam Deck support a VPN?',
@@ -214,9 +223,6 @@ export const en = {
     title: 'Support the project',
     intro:
       'Xray Decky is free and open source, developed in spare time. If it saved your gaming session, a crypto donation keeps it going — every address below belongs to the maintainer.',
-    assetHeader: 'Asset',
-    networkHeader: 'Network',
-    addressHeader: 'Address',
     copy: 'Copy',
     copied: 'Copied',
   },
@@ -243,7 +249,7 @@ export const en = {
     prereqHtml: [
       'A Steam Deck (any model)',
       '<a href="https://wiki.deckbrew.xyz/" target="_blank" rel="noopener">Decky Loader</a> installed',
-      'A server share link or subscription — <code>vless://</code>, <code>vmess://</code>, <code>trojan://</code>, <code>ss://</code>, <code>hysteria2://</code>, <code>tuic://</code> or a subscription URL',
+      'A server share link or subscription — <code>vless://</code>, <code>vmess://</code>, <code>trojan://</code>, <code>ss://</code>, <code>socks://</code>, <code>hysteria2://</code>, <code>tuic://</code> or a subscription URL',
     ],
     stepsTitle: 'Five steps to a working VPN',
     stepsHtml: [
@@ -254,6 +260,6 @@ export const en = {
       '<b>Connect and verify</b> — flip the connection toggle and watch the live speed in the card; open any geo-restricted store page or a what-is-my-ip site in the Deck browser to confirm the new exit IP.',
     ],
     troubleshootingTitle: 'Something not working?',
-    troubleshootingHtml: `Check the <a href="${landingFaqHref}">troubleshooting FAQ</a> on the landing page — it covers connection failures, TUN mode, the kill switch, and reaching the admin panel. Worst case, <code>defaults/recover.sh</code> ships with the plugin and restores networking unconditionally.`,
+    troubleshootingHtml: `Check the <a href="${landingFaqHref}">troubleshooting FAQ</a> on the landing page — it covers connection failures, TUN mode, the kill switch, and reaching the admin panel. Worst case, run <code>sudo bash ~/homebrew/plugins/xray-decky/recover.sh</code> to restore networking unconditionally.`,
   },
 } satisfies Dict;

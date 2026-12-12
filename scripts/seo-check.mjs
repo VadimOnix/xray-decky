@@ -114,7 +114,8 @@ function checkSite() {
     const alternates = [...s.matchAll(/<link rel="alternate" hreflang="([^"]+)" href="([^"]+)"/g)];
     if (canonical) pageAlternates.set(canonical, alternates.map((m) => `${m[1]}=${m[2]}`).sort());
 
-    const hreflangs = (s.match(/hreflang=/g) ?? []).length;
+    const head = s.match(/<head>([\s\S]*?)<\/head>/i)?.[1] ?? s;
+    const hreflangs = (head.match(/hreflang=/g) ?? []).length;
     const expected = page === 'changelog.html' ? 0 : 6;
     if (hreflangs !== expected) fail(`${page}: expected ${expected} hreflang links, found ${hreflangs}`);
 

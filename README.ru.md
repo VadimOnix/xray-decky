@@ -80,15 +80,15 @@ Mode). Xray Decky — это плагин для [Decky Loader](https://wiki.dec
 Desktop Mode, но может не охватывать игры и системные службы в игровом
 режиме.
 
-**Использование, устранение неполадок и другое:** [документация на GitHub Pages](https://vadimonix.github.io/xray-decky/).
+**Использование, устранение неполадок и другое:** [документация на GitHub Pages](https://vadimonix.github.io/xray-decky/ru/).
 
 ## Разработка
 
 ### Требования
 
-- Node.js v16.14+
+- Node.js 22.22.2+
 - pnpm v9 (обязательно)
-- Python 3.x
+- Python 3.11+
 - бинарник xray-core
 
 ### Настройка
@@ -138,10 +138,13 @@ Xray Decky бесплатен и open source, разрабатывается в 
 
 ## Лицензия
 
-MIT — см. LICENSE.
+MIT — см. [LICENSE](LICENSE) и [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).
 
 ## Ресурсы
 
+- [История изменений](CHANGELOG.md)
+- [Политика безопасности](SECURITY.md)
+- [Уведомления о сторонних компонентах](THIRD_PARTY_NOTICES.md)
 - [Decky Loader](https://wiki.deckbrew.xyz/)
 - [xray-core](https://xtls.github.io/)
 - [Спецификация плагина](./specs/001-xray-vless-decky/spec.md)

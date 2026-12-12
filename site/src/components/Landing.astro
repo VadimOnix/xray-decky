@@ -1,6 +1,5 @@
 ---
 import type { Dict } from '../i18n/types';
-import { withBase } from '../lib/urls';
 import Donate from './Donate.astro';
 
 interface Props {
@@ -47,7 +46,7 @@ const FEATURE_ICONS: string[] = [
         {t.hero.stats.map((stat) => (
           <li>
             {stat.countup !== undefined ? (
-              <b data-countup={stat.countup}>0</b>
+              <b data-countup={stat.countup}>{stat.countup}</b>
             ) : (
               <b>{stat.value}</b>
             )}
@@ -58,10 +57,16 @@ const FEATURE_ICONS: string[] = [
     </div>
 
     <!-- Animated demo: Steam Deck (QAM) + phone (admin panel) -->
-    <div class="hero-demo" id="demo" data-state="idle" aria-label={t.hero.demoAriaLabel}>
-      <div class="demo-stage">
+    <figure
+      class="hero-demo"
+      id="demo"
+      data-state="idle"
+      aria-label={t.hero.demoAriaLabel}
+      data-demo-i18n={JSON.stringify(t.hero.demo)}
+    >
+      <div class="demo-stage" aria-hidden="true">
       <!-- Steam Deck -->
-      <div class="deck" aria-hidden="true">
+      <div class="deck">
         <div class="deck-side deck-side-l">
           <span class="deck-mini-btn"></span>
           <div class="deck-stick"></div>
@@ -99,7 +104,7 @@ const FEATURE_ICONS: string[] = [
             </div>
             <div class="qam-opts">
               <span class="qam-opt on">TUN</span>
-              <span class="qam-opt">Kill switch</span>
+              <span class="qam-opt">{t.hero.demo.killSwitch}</span>
             </div>
           </div>
         </div>
@@ -113,7 +118,7 @@ const FEATURE_ICONS: string[] = [
       </div>
 
       <!-- Phone with the admin panel -->
-      <div class="phone" aria-hidden="true">
+      <div class="phone">
         <div class="phone-notch"></div>
         <div class="phone-screen">
           <div class="ph-topbar">
@@ -150,12 +155,12 @@ const FEATURE_ICONS: string[] = [
       </div>
       </div>
 
-      <p class="demo-caption">{t.hero.demoCaption}</p>
-    </div>
+      <figcaption class="demo-caption">{t.hero.demoCaption}</figcaption>
+    </figure>
   </div>
 </header>
 
-<main>
+<main id="main-content">
   <!-- Protocol strip -->
   <section class="protocols reveal" aria-label={t.protocols.ariaLabel}>
     <div class="proto-strip">
@@ -254,5 +259,7 @@ const FEATURE_ICONS: string[] = [
   <Donate t={t} />
 </main>
 
-<script is:inline src={withBase('scripts/demo.js')} defer></script>
-<script is:inline src={withBase('scripts/donate.js')} defer></script>
+<script>
+  import '../scripts/demo';
+  import '../scripts/donate';
+</script>

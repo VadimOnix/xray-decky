@@ -19,6 +19,8 @@ export const ru = {
 
   nav: {
     ariaLabel: 'Основная навигация',
+    skipToContent: 'Перейти к содержимому',
+    langAriaLabel: 'Язык',
     features: 'Возможности',
     panel: 'Панель администратора',
     install: 'Установка',
@@ -39,8 +41,8 @@ export const ru = {
     ctaGithub: 'Смотреть на GitHub',
     statsAriaLabel: 'Факты о проекте',
     stats: [
-      { countup: 6, label: 'поддерживаемых протоколов' },
-      { countup: 199, label: 'тестов бэкенда' },
+      { countup: 7, label: 'поддерживаемых протоколов' },
+      { countup: 385, label: 'тестов бэкенда' },
       { value: 'EN·RU', label: 'два языка' },
       { value: 'MIT', label: 'лицензия' },
     ],
@@ -49,9 +51,16 @@ export const ru = {
     demo: {
       deckStatus: 'Отключено',
       enableConnection: 'Включить подключение',
+      killSwitch: 'Kill switch',
       phonePill: 'ОФФЛАЙН',
       phoneStatus: 'Отключено',
       phoneSub: 'Прокси неактивен',
+      connectingStatus: 'Подключение…',
+      connectingPill: 'ПОДКЛЮЧЕНИЕ',
+      connectingSub: 'Запуск xray-core',
+      connectedStatus: 'Подключено',
+      connectedPill: 'ПОДКЛЮЧЕНО',
+      connectedSub: 'Трафик идёт через прокси',
     },
     demoCaption: 'Быстрый доступ на Deck · панель администратора на телефоне — подключение одним нажатием',
   },
@@ -66,7 +75,7 @@ export const ru = {
   features: [
     {
       title: 'Импорт одной вставкой',
-      html: 'Вставьте любую ссылку <code>vless://</code>, <code>vmess://</code>, <code>trojan://</code>, <code>ss://</code>, <code>hysteria2://</code> или <code>tuic://</code>, URL подписки, её тело в base64 — или целиком JSON-конфиг sing-box.',
+      html: 'Вставьте любую ссылку <code>vless://</code>, <code>vmess://</code>, <code>trojan://</code>, <code>ss://</code>, <code>socks://</code>, <code>hysteria2://</code> или <code>tuic://</code>, URL подписки, её тело в base64 — или целиком JSON-конфиг sing-box.',
     },
     {
       title: 'Подписки и список серверов',
@@ -94,7 +103,7 @@ export const ru = {
     },
     {
       title: 'Отказоустойчивость по умолчанию',
-      html: 'Супервизор процессов перезапускает упавшее ядро за секунды, маршруты восстанавливаются после сна, версии закреплены — и всё это покрыто 199 тестами бэкенда.',
+      html: 'Супервизор процессов перезапускает упавшее ядро за секунды, маршруты восстанавливаются после сна, версии закреплены — и всё это покрыто 385 тестами бэкенда.',
     },
   ],
 
@@ -182,11 +191,11 @@ export const ru = {
     },
     {
       q: 'Режим TUN не работает',
-      html: '<ul><li>Убедитесь, что у плагина есть необходимые привилегии (см. INSTALLATION.md в репозитории)</li><li>Переключите TUN заново после обновления системы — обновления SteamOS могут сбрасывать разрешения</li></ul>',
+      html: '<ul><li>Xray Decky запрашивает права root автоматически через Decky Loader — ручная настройка sudoers не требуется</li><li>Если после обновления SteamOS плагин сообщает об отсутствии прав, перезапустите Decky Loader (<code>sudo systemctl restart plugin_loader</code>) и снова включите TUN</li></ul>',
     },
     {
       q: 'Kill switch блокирует трафик',
-      html: '<ul><li>Переподключите прокси — kill switch снимется автоматически</li><li>Или нажмите <b>Unblock traffic</b> в плагине / панели администратора</li><li>В крайнем случае: <code>defaults/recover.sh</code> поставляется с плагином и безусловно восстанавливает сеть</li></ul>',
+      html: '<ul><li>Переподключите прокси — kill switch снимется автоматически</li><li>Или нажмите <b>Unblock traffic</b> в плагине / панели администратора</li><li>В крайнем случае выполните <code>sudo bash ~/homebrew/plugins/xray-decky/recover.sh</code> — скрипт безусловно восстановит сеть</li></ul>',
     },
     {
       q: 'Не открывается панель администратора с телефона',
@@ -194,7 +203,7 @@ export const ru = {
     },
     {
       q: 'Отсутствует бинарник xray-core',
-      html: '<ul><li>При следующем запуске плагин автоматически скачает закреплённую версию ядра заново</li><li>Нет сети? Скачайте вручную со страницы <a href="https://github.com/XTLS/Xray-core/releases" target="_blank" rel="noopener">релизов Xray-core</a> в папку <code>backend/out/</code></li></ul>',
+      html: '<ul><li>При следующем запуске плагин автоматически скачает закреплённую версию ядра заново</li><li>Нет сети? Скачайте вручную со страницы <a href="https://github.com/XTLS/Xray-core/releases" target="_blank" rel="noopener">релизов Xray-core</a> и поместите <code>xray-core</code>, <code>geoip.dat</code> и <code>geosite.dat</code> в <code>~/homebrew/data/xray-decky/bin/</code> (или <code>~/homebrew/plugins/xray-decky/bin/</code>)</li></ul>',
     },
     {
       q: 'Поддерживает ли Steam Deck VPN?',
@@ -214,9 +223,6 @@ export const ru = {
     title: 'Поддержать проект',
     intro:
       'Xray Decky бесплатен и open source, разрабатывается в свободное время. Если плагин выручил вас во время игры — донат в криптовалюте поможет проекту жить. Все адреса ниже принадлежат автору.',
-    assetHeader: 'Монета',
-    networkHeader: 'Сеть',
-    addressHeader: 'Адрес',
     copy: 'Копировать',
     copied: 'Скопировано',
   },
@@ -243,7 +249,7 @@ export const ru = {
     prereqHtml: [
       'Steam Deck (любая модель)',
       'Установленный <a href="https://wiki.deckbrew.xyz/" target="_blank" rel="noopener">Decky Loader</a>',
-      'Ссылка сервера или подписка — <code>vless://</code>, <code>vmess://</code>, <code>trojan://</code>, <code>ss://</code>, <code>hysteria2://</code>, <code>tuic://</code> или URL подписки',
+      'Ссылка сервера или подписка — <code>vless://</code>, <code>vmess://</code>, <code>trojan://</code>, <code>ss://</code>, <code>socks://</code>, <code>hysteria2://</code>, <code>tuic://</code> или URL подписки',
     ],
     stepsTitle: 'Пять шагов до работающего VPN',
     stepsHtml: [
@@ -254,6 +260,6 @@ export const ru = {
       '<b>Подключитесь и проверьте</b> — включите переключатель подключения и следите за скоростью в реальном времени в карточке; откройте в браузере Deck любую страницу магазина с гео-ограничением или сайт определения IP, чтобы убедиться в новом выходном IP.',
     ],
     troubleshootingTitle: 'Что-то не работает?',
-    troubleshootingHtml: `Загляните в <a href="${landingFaqHref}">FAQ по решению проблем</a> на главной странице — там разобраны сбои подключения, режим TUN, kill switch и доступ к панели администратора. В крайнем случае, <code>defaults/recover.sh</code> поставляется с плагином и безусловно восстанавливает сеть.`,
+    troubleshootingHtml: `Загляните в <a href="${landingFaqHref}">FAQ по решению проблем</a> на главной странице — там разобраны сбои подключения, режим TUN, kill switch и доступ к панели администратора. В крайнем случае выполните <code>sudo bash ~/homebrew/plugins/xray-decky/recover.sh</code> — скрипт безусловно восстановит сеть.`,
   },
 } satisfies Dict;

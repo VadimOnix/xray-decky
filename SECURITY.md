@@ -20,62 +20,30 @@ If you discover a security vulnerability in this project, please report it respo
 
 We appreciate your effort to report vulnerabilities responsibly and will acknowledge your contribution once the issue is resolved.
 
-## LAN Admin Server Security Posture
+## LAN Admin & Import Server Security Posture
 
-The plugin embeds an aiohttp HTTPS server (import page + `/admin` panel +
-`/api/v1/*`) on a configurable port (default 8765, `py_modules/backend/src/import_server.py`,
-`py_modules/backend/src/admin_api.py`).
+The plugin embeds an aiohttp HTTPS server (QR import page `/import` + `/admin` panel + `/api/v1/*`) on a configurable port (default 8765, `py_modules/backend/src/import_server.py`, `py_modules/backend/src/admin_api.py`).
 
-- **Transport:** the server only starts once a self-signed TLS certificate is
-  generated (OpenSSL, 365-day validity, `py_modules/backend/src/cert_utils.py:23-72`)
-  and only serves HTTPS with a minimum protocol version of TLS 1.2
-  (`main.py:255-257`). There is no plaintext HTTP fallback.
-- **Token auth:** every `/api/v1/*` endpoint requires a random per-install
-  token (`secrets.token_urlsafe(16)`, generated on first use and stored in
-  plugin settings — `admin_api.py:104-113`), presented via the
-  `X-Admin-Token` header or a `?token=` query parameter and checked with a
-  constant-time comparison (`secrets.compare_digest`, `admin_api.py:202-209`).
-  The token is shown to the user as a QR code from the Quick Access Menu.
-- **Rate limiting:** failed-auth attempts are tracked per client IP; after 15
-  failures within a 60-second window the client is locked out for 60 seconds
-  (`admin_api.py:28-30, 54-84`). This is an in-memory speed bump against
-  brute-forcing the token over the LAN, not a persistent ban list.
-- **Credential redaction:** status and profile-list responses strip stored
-  server configs down to a fixed allow-list of non-secret fields
-  (`config_summary`, `admin_api.py:86-101, 145-149`); the one endpoint that
-  returns full, un-redacted profiles (`GET /api/v1/export`) is gated by the
-  same token and only invoked explicitly from the panel
-  (`admin_api.py:400-409`).
-- **Bind scope:** an "Allow LAN access" preference controls whether the
-  server binds `0.0.0.0` (LAN, needed for QR pairing from a phone — the
-  default) or `127.0.0.1` (Deck-only), toggleable from the QAM
-  (`lan_access_enabled` / `admin_bind_host`, `admin_api.py:116-142`).
-- **Intentionally open endpoint:** `POST /import` accepts a share link
-  without a token, by design — it is the bootstrap pairing flow for a fresh
-  install (`import_server.py:34-105`). The response embeds the admin
-  URL+token on any successful import while the profile store is empty
-  (fresh install or after removing all profiles) (`import_server.py:93-99`).
+- **Transport:** the server only starts once a self-signed TLS certificate is generated (`py_modules/backend/src/cert_utils.py`, OpenSSL with scrubbed subprocess environment, `localhost`/`127.0.0.1` SANs, atomic `0600` private key creation with startup permission repair, and automatic renewal within 30 days of expiry) and serves HTTPS with TLS 1.2+ only (`main.py`). There is no plaintext HTTP fallback.
+- **Admin authentication (`/api/v1/*`):** every `/api/v1/*` endpoint requires a random per-install admin token (`ensure_admin_token` in `admin_api.py`) presented **only** in the `X-Admin-Token` HTTP header (never query strings) and verified with constant-time comparison (`secrets.compare_digest`). QR and bootstrap URLs carry the token in the `#token=` fragment, which browsers never transmit in HTTP requests or `Referer` headers and which `admin.js` immediately strips from `location.hash`.
+- **Authenticated QR import (`POST /import`):** protected by a dedicated, rotating `X-Import-Token` (`ensure_import_token` / `rotate_import_token` in `admin_api.py`) encoded in the `#token=` fragment of the setup QR code and shown in the Quick Access Menu for manual entry. The token rotates immediately after every successful import and on configuration reset, enforces a 2 MiB request body limit, and never returns the admin token once any profile exists.
+- **Pre-auth CSRF, Content-Type & rate limiting:** mutating endpoints reject cross-site requests (`Sec-Fetch-Site` / `Origin`) and non-JSON Content-Types (`415`) before token verification. Both `/import` and `/api/v1/*` share an in-memory per-IP brute-force rate limiter (`RateLimiter` in `admin_api.py`: 15 failed attempts in 60 s triggers a 60 s lockout).
+- **Security headers & credential hygiene:** every response sets strict `Content-Security-Policy` (`script-src 'self'`, `frame-ancestors 'none'`), `X-Frame-Options: DENY`, `X-Content-Type-Options: nosniff`, `Referrer-Policy: no-referrer`, and `Cache-Control: no-store` on HTML and API responses. Status and profile-list endpoints redact secrets via `config_summary`; full share links are served only on explicit `GET /api/v1/export` and cleared from JS memory when collapsed. Generated proxy runtime configs live in a private `0700` directory with `0600` permissions and are purged on boot.
+- **Bind scope:** an **Allow LAN access** preference controls whether the server binds `0.0.0.0` (LAN, needed for QR pairing from a phone — the default) or `127.0.0.1` (Deck-only), toggleable from the QAM (`lan_access_enabled` / `admin_bind_host` in `admin_api.py`).
 
-## Why the Plugin Requests `root`
+## Why the Plugin Requests `root` & Network Isolation
 
-`plugin.json` sets `"flags": ["root"]` because core functionality requires
-privileged system operations that Decky Loader's sandboxed plugin user
-cannot perform: creating and routing a TUN network interface for system-wide
-proxying (`ip tuntap`/`ip link`/`ip route`, `py_modules/backend/src/tun_manager.py`),
-installing/removing the `iptables`/`ip6tables` kill-switch chain that blocks
-traffic if the proxy drops (`py_modules/backend/src/kill_switch.py`), and
-writing the desktop session's system proxy settings
-(`py_modules/backend/src/system_proxy.py`). `defaults/recover.sh` (shipped
-with the plugin) reverses all three manually if the plugin ever exits
-without cleaning up.
+`plugin.json` sets `"flags": ["root"]` because core functionality requires privileged system operations:
+
+- **TUN routing & leak closure (`py_modules/backend/src/tun_manager.py`):** manages the `xray0` interface and `default dev xray0 metric 50` route, installs the fail-closed IPv6 leak block (`XRAY_TUN_IPV6_BLOCK`), and redirects private-subnet port-53 DNS (`XRAY_TUN_DNS`) into the tunnel.
+- **`fwmark` Kill Switch (`py_modules/backend/src/kill_switch.py`):** proactively arms on TUN connect and reacts to crashes using a shared `SO_MARK` / `fwmark` (`0x5852`) across both `xray-core` and `sing-box` instead of `--uid-owner 0`, permitting non-DNS LAN/link-local/mDNS/Steam Remote Play traffic while blocking CGNAT (`100.64.0.0/10`) and public internet. Boot reconciliation unconditionally cleans leftover TUN chains and detects any still-hooked kill-switch chain.
+- **Desktop system proxy (`py_modules/backend/src/system_proxy.py`):** updates GNOME/KDE session proxy settings cleanly on connect/disconnect.
+- **Emergency recovery:** `recover.sh` (shipped in the plugin root from `defaults/recover.sh`) reverses all firewall chains (`XRAY_KILLSWITCH`, `XRAY_TUN_IPV6_BLOCK`, `XRAY_TUN_DNS`), stale routes, proxy processes, and system proxy settings unconditionally.
 
 ## Runtime Binary Download Policy
 
-`xray-core` and `sing-box` are not required to be bundled in the store
-package; if missing, the plugin downloads them on first use into the
-Decky-managed runtime directory. Both are version-pinned and, when a hash is
-configured, sha256-verified against upstream GitHub release assets before
-use — see `py_modules/backend/src/xray_version.json` (`XTLS/Xray-core`) and
-`py_modules/backend/src/singbox_version.json` (`SagerNet/sing-box`). Bumping
-a pinned version is a deliberate, reviewed change to those JSON files, not
-something the plugin decides at runtime.
+Published GitHub Release ZIPs bundle the official, unmodified `xray-core` release binary (`bin/xray-core`, `geoip.dat`, `geosite.dat`); `sing-box` is downloaded on demand into the Decky-managed runtime directory only when a Hysteria2 or TUIC profile is used. Both downloaders (`py_modules/backend/src/xray_downloader.py`, `py_modules/backend/src/singbox_downloader.py`) read pinned versions and SHA-256 checksums from `xray_version.json` / `singbox_version.json`, fail closed on missing or malformed pins/digests, enforce HTTPS-only transfers (`--proto =https --proto-redir =https`, system CA bundle), and install atomically via same-filesystem staging and `os.replace()`.
+
+## Subscription Fetch & `x-hwid` Privacy
+
+Subscription URLs are passed to `curl` via stdin (`--config -`, never command-line arguments) with `--proto =http,https` and `--proto-redir =http,https`. For commercial subscription panels that expect a device identifier, the plugin generates a random, pseudonymous 32-hex per-install `x-hwid` (`secrets.token_hex(16)`) — never derived from `/etc/machine-id` or hardware serials — enabled by default with an opt-out toggle and Regenerate action in the Web Admin Panel. `x-hwid` is sent strictly over `https://`, stripped on cross-origin redirects or HTTPS→HTTP downgrades, passed to `curl` only via stdin, and never logged.

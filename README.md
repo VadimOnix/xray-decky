@@ -70,9 +70,9 @@ Without TUN, the plugin falls back to SOCKS proxy mode, which works in Desktop M
 
 ### Prerequisites
 
-- Node.js v16.14+
+- Node.js 22.22.2+
 - pnpm v9 (mandatory)
-- Python 3.x
+- Python 3.11+
 - xray-core binary
 
 ### Setup
@@ -122,10 +122,13 @@ gaming session, a crypto donation keeps it going.
 
 ## License
 
-MIT — see LICENSE.
+MIT — see [LICENSE](LICENSE) and [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).
 
 ## Resources
 
+- [Changelog](CHANGELOG.md)
+- [Security policy](SECURITY.md)
+- [Third-party notices](THIRD_PARTY_NOTICES.md)
 - [Decky Loader](https://wiki.deckbrew.xyz/)
 - [xray-core](https://xtls.github.io/)
 - [Plugin spec](./specs/001-xray-vless-decky/spec.md)

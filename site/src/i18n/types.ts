@@ -50,6 +50,8 @@ export interface Dict {
 
   nav: {
     ariaLabel: string;
+    skipToContent: string;
+    langAriaLabel: string;
     features: string;
     panel: string;
     install: string;
@@ -70,20 +72,20 @@ export interface Dict {
     statsAriaLabel: string;
     stats: HeroStat[];
     demoAriaLabel: string;
-    /**
-     * Initial (pre-JS) text for the animated deck+phone demo. demo.js takes
-     * over immediately on load and currently hardcodes its own English
-     * state labels (Connecting…, Connected, …) — full localization of the
-     * running animation is deferred to the task that ports
-     * public/scripts/demo.js itself. These values only cover the idle
-     * snapshot rendered before/without that script.
-     */
+    /** Localized labels for all states of the animated Deck+phone hero demo. */
     demo: {
       deckStatus: string;
       enableConnection: string;
+      killSwitch: string;
       phonePill: string;
       phoneStatus: string;
       phoneSub: string;
+      connectingStatus: string;
+      connectingPill: string;
+      connectingSub: string;
+      connectedStatus: string;
+      connectedPill: string;
+      connectedSub: string;
     };
     demoCaption: string;
   };
@@ -129,10 +131,7 @@ export interface Dict {
   donate: {
     title: string;
     intro: string;
-    assetHeader: string;
-    networkHeader: string;
-    addressHeader: string;
-    /** Copy-button label and its post-click confirmation (see scripts/donate.js). */
+    /** Copy-button label and its post-click confirmation (see scripts/donate.ts). */
     copy: string;
     copied: string;
   };
