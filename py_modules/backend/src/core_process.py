@@ -160,14 +160,22 @@ class PipeDrainer:
         )
 
     async def _drain(self, stream: asyncio.StreamReader) -> None:
+        import codecs
+
+        decoder = codecs.getincrementaldecoder("utf-8")("ignore")
         partial = ""
         truncated = False
         try:
             while True:
                 chunk = await stream.read(_READ_CHUNK_BYTES)
                 if not chunk:
+                    tail = decoder.decode(b"", final=True)
+                    if tail and not truncated:
+                        partial += tail[: _MAX_LINE_CHARS - len(partial)]
                     break
-                text = chunk.decode("utf-8", errors="ignore")
+                text = decoder.decode(chunk, final=False)
+                if not text:
+                    continue
                 parts = text.split("\n")
                 for idx, segment in enumerate(parts):
                     if idx > 0:
@@ -210,7 +218,11 @@ class PipeDrainer:
             task.cancel()
         try:
             await task
-        except (asyncio.CancelledError, Exception):
+        except asyncio.CancelledError:
+            current = asyncio.current_task()
+            if current is not None and current.cancelling():
+                raise
+        except Exception:
             pass
 
     def text(self) -> str:

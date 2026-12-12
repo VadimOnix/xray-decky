@@ -262,6 +262,19 @@ class SingBoxManager:
                 }
 
             return {"success": True, "processId": self.process_id}
+        except asyncio.CancelledError:
+            proc = self.process
+            if proc is not None and proc.returncode is None:
+                try:
+                    proc.kill()
+                except ProcessLookupError:
+                    pass
+                try:
+                    await proc.wait()
+                except Exception:
+                    pass
+            await self._cleanup_failed_start(config_file)
+            raise
         except Exception as e:
             await self._cleanup_failed_start(config_file)
             return {

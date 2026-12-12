@@ -230,7 +230,11 @@ class Plugin:
             task.cancel()
             try:
                 await task
-            except (asyncio.CancelledError, Exception):
+            except asyncio.CancelledError:
+                current = asyncio.current_task()
+                if current is not None and current.cancelling():
+                    raise
+            except Exception:
                 pass
 
     async def _main(self):
@@ -242,7 +246,6 @@ class Plugin:
         self._supervisor: Optional[XraySupervisor] = None
         self._connect_in_progress: bool = False
         self._pending_binary_task: Optional[asyncio.Task] = None
-        self._xray_ensure_task: Optional[asyncio.Task] = None
         self._connect_generation: int = 0
 
         # Remove leftover generated core configs from any prior crash/SIGKILL.
@@ -309,10 +312,19 @@ class Plugin:
         ssl_context = None
         if static_dir.is_dir() and runtime_dir:
             try:
-                Path(runtime_dir).mkdir(parents=True, exist_ok=True)
-                cert_path, key_path = ensure_cert_key(Path(runtime_dir))
+                rt_path = Path(runtime_dir)
+                rt_path.mkdir(parents=True, exist_ok=True)
+                cert_path, key_path = ensure_cert_key(rt_path)
                 ssl_context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
-                ssl_context.load_cert_chain(str(cert_path), str(key_path))
+                try:
+                    ssl_context.load_cert_chain(str(cert_path), str(key_path))
+                except ssl.SSLError:
+                    # Recover once from a mismatched cert/key pair (e.g. crash
+                    # between the two atomic renames during renewal).
+                    cert_path.unlink(missing_ok=True)
+                    key_path.unlink(missing_ok=True)
+                    cert_path, key_path = ensure_cert_key(rt_path)
+                    ssl_context.load_cert_chain(str(cert_path), str(key_path))
                 ssl_context.minimum_version = ssl.TLSVersion.TLSv1_2
             except Exception as e:
                 print(
@@ -572,7 +584,6 @@ class Plugin:
         self._connect_generation = getattr(self, "_connect_generation", 0) + 1
         await self._stop_supervisor()
         await self._cancel_task_attr("_refresh_task")
-        await self._cancel_task_attr("_xray_ensure_task")
         await self._cancel_task_attr("_pending_binary_task")
 
         runner = getattr(self, "_import_runner", None)
@@ -666,6 +677,10 @@ class Plugin:
                 return create_error_response(
                     ErrorCode.INVALID_URL, result.get("error") or "Import failed"
                 )
+            # Rotate the QR import token after every successful user-initiated
+            # import (QAM paste or /api/v1/import) so any previously shown setup
+            # QR or token cannot be replayed later.
+            rotate_import_token(settings)
             payload: Dict[str, Any] = {
                 "config": result.get("config"),
                 "profileCount": result.get("profileCount", 0),
@@ -1687,6 +1702,10 @@ class Plugin:
                             try:
                                 ensure_result = await task
                             except asyncio.CancelledError:
+                                current = asyncio.current_task()
+                                if current is not None and current.cancelling():
+                                    task.cancel()
+                                    raise
                                 if (
                                     connection_state.status
                                     == ConnectionStatus.CONNECTING
@@ -1714,28 +1733,6 @@ class Plugin:
                                 return create_error_response(
                                     ErrorCode.PROCESS_FAILED, msg
                                 )
-                        else:
-                            xray_task = getattr(self, "_xray_ensure_task", None)
-                            if xray_task is not None and not xray_task.done():
-                                task = asyncio.create_task(asyncio.shield(xray_task))
-                                self._pending_binary_task = task
-                                try:
-                                    await task
-                                except asyncio.CancelledError:
-                                    if (
-                                        connection_state.status
-                                        == ConnectionStatus.CONNECTING
-                                    ):
-                                        connection_state.set_disconnected()
-                                    return create_success_response(
-                                        {"status": "disconnected"}
-                                    )
-                                finally:
-                                    if (
-                                        getattr(self, "_pending_binary_task", None)
-                                        is task
-                                    ):
-                                        self._pending_binary_task = None
 
                     async with self._get_connection_lock():
                         # If Disconnect or teardown ran while the download was
@@ -1884,13 +1881,15 @@ class Plugin:
                     kill_switch_pref["lastDisabledAt"] = int(time.time())
                     # Deactivate if currently active
                     if kill_switch_pref.get("isActive", False):
-                        await self._stop_supervisor()
+                        connection_state = get_connection_state()
+                        if connection_state.status != ConnectionStatus.CONNECTED:
+                            await self._stop_supervisor()
+                            await active_core_manager.stop()
                         await kill_switch.deactivate()
                         kill_switch_pref["isActive"] = False
                         kill_switch_pref["deactivatedAt"] = int(time.time())
 
                         # Update connection state if blocked
-                        connection_state = get_connection_state()
                         if connection_state.status == ConnectionStatus.BLOCKED:
                             connection_state.set_disconnected()
 
@@ -1938,8 +1937,10 @@ class Plugin:
         """
         Manually deactivate kill switch (when user reconnects or disables).
 
-        Stops any active crash-recovery supervisor first so it cannot silently
-        reconnect after the user explicitly chooses to unblock traffic.
+        Serialized under ``_get_connection_lock()`` so an in-flight supervisor
+        ``restart()`` either finishes cleanly to CONNECTED (in which case
+        supervision stays active) or, if still BLOCKED, supervision is stopped
+        and any leftover core handle/config is released before deactivating.
 
         Returns:
             {
@@ -1947,10 +1948,28 @@ class Plugin:
                 'error': str | None
             }
         """
-        await self._stop_supervisor()
         async with self._get_connection_lock():
             try:
+                connection_state = get_connection_state()
+                if connection_state.status == ConnectionStatus.CONNECTED:
+                    # Supervisor already recovered to a live connection; keep
+                    # supervision intact and ensure no stale kill-switch flag.
+                    kill_switch_pref = settings.getSetting("killSwitch", {})
+                    if kill_switch_pref.get("isActive", False):
+                        result = await kill_switch.deactivate()
+                        if not result.get("success"):
+                            return create_error_response(
+                                ErrorCode.IPTABLES_FAILED,
+                                result.get("error", "Failed to deactivate kill switch"),
+                            )
+                        kill_switch_pref["isActive"] = False
+                        kill_switch_pref["deactivatedAt"] = int(time.time())
+                        settings.setSetting("killSwitch", kill_switch_pref)
+                        settings.commit()
+                    return create_success_response()
+
                 await self._stop_supervisor()
+                await active_core_manager.stop()
                 result = await kill_switch.deactivate()
 
                 if result.get("success"):
@@ -1960,7 +1979,6 @@ class Plugin:
                     settings.setSetting("killSwitch", kill_switch_pref)
 
                     # Update connection state if blocked
-                    connection_state = get_connection_state()
                     if connection_state.status == ConnectionStatus.BLOCKED:
                         connection_state.set_disconnected()
                         settings.setSetting(

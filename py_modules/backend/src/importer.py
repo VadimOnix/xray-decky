@@ -199,6 +199,7 @@ async def _fetch_via_curl(
     args = [
         "-sS",
         "-L",
+        "--globoff",
         "--proto",
         "=http,https",
         "--proto-redir",

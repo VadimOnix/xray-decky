@@ -317,9 +317,11 @@ def test_unload_and_uninstall_stop_both_cores_unconditionally_and_avoid_deadlock
 
     class _FakeRunner:
         async def cleanup(self):
-            # Must run BEFORE _connection_lock is acquired so in-flight HTTP
-            # handlers waiting on the lock never deadlock runner.cleanup().
-            assert not plugin._get_connection_lock().locked()
+            # Simulate an in-flight HTTP request finishing under _connection_lock
+            # before AppRunner.cleanup() returns. If teardown ever acquired
+            # _connection_lock before runner.cleanup(), this would deadlock.
+            async with plugin._get_connection_lock():
+                order.append("in_flight_handler_finished")
             order.append("runner_cleanup")
 
     async def scenario():
@@ -328,7 +330,7 @@ def test_unload_and_uninstall_stop_both_cores_unconditionally_and_avoid_deadlock
         plugin._refresh_task = asyncio.create_task(asyncio.sleep(60))
         await asyncio.wait_for(getattr(plugin, method_name)(), timeout=2.0)
 
-        assert order == ["runner_cleanup"]
+        assert order == ["in_flight_handler_finished", "runner_cleanup"]
         assert plugin._import_runner is None
         assert plugin._pending_binary_task is None
         assert plugin._refresh_task is None
@@ -410,21 +412,129 @@ def test_supervisor_restart_fails_closed_on_tun_route_failure_and_on_gave_up_cle
     asyncio.run(scenario())
 
 
-def test_deactivate_kill_switch_stops_supervisor(plugin_module, monkeypatch):
+def test_deactivate_kill_switch_stops_supervisor_and_never_orphans_core(
+    plugin_module, monkeypatch, tmp_path
+):
+    """
+    Regression test for Unblock/restart race:
+    When the supervisor's restart() is mid-start (inside manager.start()'s 0.5s
+    wait) and the user clicks Unblock (deactivate_kill_switch()), the core must
+    NEVER be orphaned while state becomes DISCONNECTED, and a recovered
+    CONNECTED session must never lose its supervisor.
+    """
     module = plugin_module
     plugin = module.Plugin()
-    stop_sup = AsyncMock()
-    monkeypatch.setattr(plugin, "_stop_supervisor", stop_sup)
+
+    # Real sleeping fake core so we verify an actual OS process is never orphaned.
+    fake_core = tmp_path / "sleep-core"
+    fake_core.write_text("#!/bin/sh\nsleep 30\n")
+    fake_core.chmod(0o755)
+    module.xray_manager.xray_binary_path = str(fake_core)
+
+    module.settings.setSetting("killSwitch", {"enabled": True, "isActive": True})
+    get_connection_state().set_blocked()
+
     monkeypatch.setattr(
         module.kill_switch, "deactivate", AsyncMock(return_value={"success": True})
     )
-    get_connection_state().set_blocked()
-    module.settings.setSetting("killSwitch", {"enabled": True, "isActive": True})
 
-    res = asyncio.run(plugin.deactivate_kill_switch())
+    # Case 1: Supervisor's restart() runs while Unblock arrives 0.15s later.
+    # Because deactivate_kill_switch() waits on _connection_lock instead of
+    # cancelling restart() mid-start, restart() either finishes cleanly to
+    # CONNECTED (keeping supervisor alive) OR if BLOCKED, Unblock stops both
+    # supervisor and core. In NEITHER outcome can a core be running while
+    # connection_state is DISCONNECTED.
+    captured = {}
+
+    class _RaceSupervisor:
+        def __init__(self, **kwargs):
+            captured.update(kwargs)
+            self._task = None
+            self.stopped = False
+
+        def start(self):
+            self._task = asyncio.create_task(captured["restart"]())
+
+        async def stop(self):
+            self.stopped = True
+            if self._task and not self._task.done():
+                self._task.cancel()
+                try:
+                    await self._task
+                except (asyncio.CancelledError, Exception):
+                    pass
+
+    monkeypatch.setattr(module, "XraySupervisor", _RaceSupervisor)
+
+    async def scenario_race():
+        profile = module.profile_store.get_active()
+        plugin._start_supervisor(profile, tun_mode=False, manager=module.xray_manager)
+        # Land Unblock right during xray_manager.start()'s 0.5 s startup wait.
+        await asyncio.sleep(0.15)
+        res = await plugin.deactivate_kill_switch()
+        assert res["success"] is True
+
+        state = get_connection_state().status
+        running = module.xray_manager.is_running()
+        # Invariant 1: Never DISCONNECTED with an orphaned running core.
+        assert not (running and state == ConnectionStatus.DISCONNECTED)
+        # Invariant 2: If restart() won and reached CONNECTED, supervisor stayed alive.
+        if state == ConnectionStatus.CONNECTED:
+            assert running is True
+            assert plugin._supervisor is not None
+            assert not plugin._supervisor.stopped
+        await plugin._unload()
+
+    asyncio.run(scenario_race())
+
+    # Case 2: While still BLOCKED (supervisor in backoff sleep), Unblock stops
+    # supervisor, cleans any dead handle/config, and deactivates kill switch.
+    async def scenario_blocked():
+        get_connection_state().set_blocked()
+        module.settings.setSetting("killSwitch", {"enabled": True, "isActive": True})
+        sup_stopped = False
+
+        class _SleepingSupervisor:
+            async def stop(self):
+                nonlocal sup_stopped
+                sup_stopped = True
+
+        plugin._supervisor = _SleepingSupervisor()
+        stop_core = AsyncMock(return_value={"success": True})
+        monkeypatch.setattr(module.xray_manager, "stop", stop_core)
+        module.active_core_manager = module.xray_manager
+
+        res = await plugin.deactivate_kill_switch()
+        assert res["success"] is True
+        assert sup_stopped is True
+        stop_core.assert_awaited_once()
+        assert get_connection_state().status == ConnectionStatus.DISCONNECTED
+
+    asyncio.run(scenario_blocked())
+
+
+def test_import_vless_config_rotates_import_token(plugin_module, monkeypatch):
+    """QAM paste and /api/v1/import (both via import_vless_config) must rotate importToken."""
+    module = plugin_module
+    plugin = module.Plugin()
+    monkeypatch.setattr(module, "_get_lan_ip", lambda: "192.168.1.50")
+
+    url_before = asyncio.run(plugin.get_import_server_url())
+    tok_before = url_before["token"]
+
+    res = asyncio.run(
+        plugin.import_vless_config("trojan://pw@rotated.example.com:443?security=tls")
+    )
     assert res["success"] is True
-    stop_sup.assert_awaited()
-    assert get_connection_state().status == ConnectionStatus.DISCONNECTED
+
+    url_after = asyncio.run(plugin.get_import_server_url())
+    assert url_after["token"] != tok_before
+
+    # Failed import must NOT rotate the token.
+    tok_mid = url_after["token"]
+    bad_res = asyncio.run(plugin.import_vless_config("not-a-valid-link"))
+    assert bad_res["success"] is False
+    assert asyncio.run(plugin.get_import_server_url())["token"] == tok_mid
 
 
 def test_reset_vless_config_rotates_import_token_and_get_import_url_returns_token(
@@ -456,3 +566,4 @@ def test_unused_settings_rpcs_removed(plugin_module):
         "settings_setSetting",
     ):
         assert not hasattr(plugin_cls, name), f"{name} should be removed"
+

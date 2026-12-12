@@ -211,3 +211,57 @@ def test_pipe_drainer_prevents_256kb_deadlock_and_cleans_up(
         assert mgr._stderr_drainer is None
 
     asyncio.run(scenario())
+
+
+@pytest.mark.parametrize("core_cls", [XrayManager, SingBoxManager])
+def test_cancelled_start_kills_process_and_unlinks_config(
+    monkeypatch, tmp_path: Path, core_cls
+):
+    monkeypatch.setenv("DECKY_PLUGIN_RUNTIME_DIR", str(tmp_path / "rt"))
+    profile = VLESS_PROFILE if core_cls is XrayManager else HY2_PROFILE
+    fake_bin = _fake_binary(tmp_path, f"sleep-{core_cls.__name__}", "exec sleep 30")
+    mgr = core_cls(fake_bin)
+    cfg = Path(mgr.generate_config(profile))
+
+    async def scenario():
+        task = asyncio.create_task(mgr.start(str(cfg)))
+        # Wait until subprocess has actually spawned during the 0.5 s startup wait.
+        for _ in range(40):
+            if mgr.process is not None:
+                break
+            await asyncio.sleep(0.01)
+        proc = mgr.process
+        assert proc is not None
+
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+
+        assert proc.returncode is not None, "cancelled start() orphaned running core"
+        assert mgr.process is None
+        assert mgr.is_running() is False
+        assert not cfg.exists()
+
+    asyncio.run(scenario())
+
+
+def test_pipe_drainer_preserves_multibyte_utf8_across_chunk_boundary():
+    class _SplitStream:
+        def __init__(self, chunks):
+            self._chunks = list(chunks)
+
+        async def read(self, _n):
+            return self._chunks.pop(0) if self._chunks else b""
+
+    # U+1F680 (🚀) is 4 UTF-8 bytes (\xf0\x9f\x9a\x80) split 2+2 across chunks.
+    rocket = "🚀".encode("utf-8")
+
+    async def scenario():
+        drainer = core_process.PipeDrainer(
+            _SplitStream([b"hello " + rocket[:2], rocket[2:] + b" world\n"])
+        )
+        await drainer.finish(timeout=1.0)
+        assert drainer.text() == "hello 🚀 world"
+
+    asyncio.run(scenario())
+
