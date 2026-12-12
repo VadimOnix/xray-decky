@@ -1,5 +1,5 @@
 import type { CSSProperties } from 'react';
-import { FC, useCallback, useEffect, useState } from 'react';
+import { FC, useState } from 'react';
 import { Focusable } from '@decky/ui';
 import { FaPlug, FaInfoCircle, FaSlidersH } from 'react-icons/fa';
 import type { IconType } from 'react-icons';
@@ -27,10 +27,6 @@ import { t } from '../../utils/i18n';
 const TAB_MAIN = 'main';
 const TAB_CONFIG_INFO = 'config-info';
 const TAB_OPTIONS = 'options';
-
-// Module scope, not a per-render array: goPrev/goNext close over it, so a fresh
-// array each render would make them a lying `useCallback(..., [])`.
-const TAB_IDS = [TAB_MAIN, TAB_CONFIG_INFO, TAB_OPTIONS] as const;
 
 const TAB_TITLES: Record<string, string> = {
   [TAB_MAIN]: t('tabs.connection'),
@@ -97,6 +93,7 @@ const TabButton: FC<TabButtonProps> = ({
 
 interface ConfiguredLayoutProps {
   configSummary: ConnectionConfigSummary;
+  configVersion?: number;
   connection: ConnectionState;
   options: OptionsState;
   onToggleConnection: (enable: boolean) => Promise<ToggleConnectionResponse>;
@@ -109,6 +106,7 @@ interface ConfiguredLayoutProps {
 
 export const ConfiguredLayout: FC<ConfiguredLayoutProps> = ({
   configSummary,
+  configVersion,
   connection,
   options,
   onToggleConnection,
@@ -121,35 +119,6 @@ export const ConfiguredLayout: FC<ConfiguredLayoutProps> = ({
   const [activeTab, setActiveTab] = useState(TAB_MAIN);
   const [focusedTabIndex, setFocusedTabIndex] = useState<number | null>(null);
   const isResetDisabled = ['connecting', 'connected', 'blocked'].includes(connection.status);
-
-  const goPrev = useCallback(() => {
-    setActiveTab((prev) => {
-      const i = TAB_IDS.indexOf(prev as (typeof TAB_IDS)[number]);
-      return TAB_IDS[Math.max(0, i - 1)];
-    });
-  }, []);
-  const goNext = useCallback(() => {
-    setActiveTab((prev) => {
-      const i = TAB_IDS.indexOf(prev as (typeof TAB_IDS)[number]);
-      return TAB_IDS[Math.min(TAB_IDS.length - 1, i + 1)];
-    });
-  }, []);
-
-  useEffect(() => {
-    const onKeyDown = (e: KeyboardEvent) => {
-      if (e.key === 'ArrowLeft') {
-        goPrev();
-        setFocusedTabIndex((prev) => Math.max(0, (prev ?? 0) - 1));
-        e.preventDefault();
-      } else if (e.key === 'ArrowRight') {
-        goNext();
-        setFocusedTabIndex((prev) => Math.min(2, (prev ?? 0) + 1));
-        e.preventDefault();
-      }
-    };
-    window.addEventListener('keydown', onKeyDown);
-    return () => window.removeEventListener('keydown', onKeyDown);
-  }, [goPrev, goNext]);
 
   const tabRowStyle: CSSProperties = {
     display: 'flex',
@@ -192,7 +161,7 @@ export const ConfiguredLayout: FC<ConfiguredLayoutProps> = ({
       {activeTab === TAB_MAIN && (
         <>
           <PanelSectionRow>
-            <ServerPicker />
+            <ServerPicker refreshKey={configVersion} />
           </PanelSectionRow>
           <PanelSectionRow>
             <ConnectionToggle status={connection.status} onToggle={onToggleConnection} />
@@ -236,6 +205,7 @@ export const ConfiguredLayout: FC<ConfiguredLayoutProps> = ({
               enabled={options.tunEnabled}
               hasPrivileges={options.tunHasPrivileges}
               isActive={options.tunActive}
+              tunInterface={options.tunInterface}
               onToggle={onToggleTUNMode}
               onCheckPrivileges={onCheckTUNPrivileges}
             />

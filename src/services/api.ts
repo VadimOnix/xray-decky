@@ -43,8 +43,10 @@ export interface ResetConfigResponse {
 }
 
 export interface GetConfigResponse {
+  success?: boolean;
   config?: VLESSConfig;
-  exists: boolean;
+  exists?: boolean;
+  error?: string;
 }
 
 export interface ValidateConfigResponse {
@@ -84,7 +86,7 @@ export interface CheckPrivilegesResponse {
 export interface TUNModeStatusResponse {
   enabled: boolean;
   hasPrivileges: boolean;
-  tunInterface?: string;
+  tunInterface?: string | null;
   isActive: boolean;
 }
 
@@ -122,17 +124,21 @@ export interface SystemProxyStatusResponse {
 }
 
 export interface ImportServerUrlResponse {
-  baseUrl: string;
-  path: string;
+  success?: boolean;
+  baseUrl?: string;
+  path?: string;
   token?: string;
   allowLan?: boolean;
+  error?: string;
 }
 
 export interface AdminPanelUrlResponse {
-  baseUrl: string;
-  path: string;
-  token: string;
+  success?: boolean;
+  baseUrl?: string;
+  path?: string;
+  token?: string;
   allowLan?: boolean;
+  error?: string;
 }
 
 export interface SetLanAccessResponse {

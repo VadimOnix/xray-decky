@@ -1,4 +1,4 @@
-import { FC, type CSSProperties, useCallback, useEffect, useState } from 'react';
+import { FC, type CSSProperties, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { DialogButton, Dropdown, Focusable, showContextMenu, Menu, MenuItem } from '@decky/ui';
 import {
   getProfiles,
@@ -60,10 +60,19 @@ export const ServerPicker: FC<ServerPickerProps> = ({ refreshKey }) => {
   const [activeId, setActiveId] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const isMountedRef = useRef(true);
+
+  useEffect(() => {
+    isMountedRef.current = true;
+    return () => {
+      isMountedRef.current = false;
+    };
+  }, []);
 
   const load = useCallback(async () => {
     try {
       const result = await getProfiles();
+      if (!isMountedRef.current) return false;
       if (result.success) {
         setProfiles(result.profiles || []);
         setActiveId(result.activeId ?? null);
@@ -88,8 +97,12 @@ export const ServerPicker: FC<ServerPickerProps> = ({ refreshKey }) => {
       try {
         await setActiveProfile(profileId);
       } finally {
-        await load();
-        setBusy(false);
+        if (isMountedRef.current) {
+          await load();
+          if (isMountedRef.current) {
+            setBusy(false);
+          }
+        }
       }
     },
     [activeId, busy, load]
@@ -105,19 +118,51 @@ export const ServerPicker: FC<ServerPickerProps> = ({ refreshKey }) => {
           profileId === undefined
             ? await testProfilesLatency()
             : await testProfilesLatency(profileId);
+        if (!isMountedRef.current) return;
         if (!result.success) {
           setError(result.error || t('servers.pingFailed'));
         }
       } catch {
-        setError(t('servers.pingFailed'));
-      } finally {
-        if (!(await load())) {
-          setError((current) => current ?? t('servers.refreshFailed'));
+        if (isMountedRef.current) {
+          setError(t('servers.pingFailed'));
         }
-        setBusy(false);
+      } finally {
+        if (isMountedRef.current) {
+          const refreshed = await load();
+          if (isMountedRef.current) {
+            if (!refreshed) {
+              setError((current) => current ?? t('servers.refreshFailed'));
+            }
+            setBusy(false);
+          }
+        }
       }
     },
     [busy, load]
+  );
+
+  const dropdownOptions = useMemo(
+    () =>
+      profiles.map((profile) => ({
+        data: profile.id,
+        label: (
+          <span style={rowStyle}>
+            <span
+              style={{
+                overflow: 'hidden',
+                textOverflow: 'ellipsis',
+                whiteSpace: 'nowrap',
+              }}
+            >
+              {profileLabel(profile)}
+            </span>
+            <span style={{ color: latencyColor(profile.latencyMs), fontVariant: 'tabular-nums' }}>
+              {latencyText(profile)}
+            </span>
+          </span>
+        ),
+      })),
+    [profiles]
   );
 
   if (profiles.length === 0) {
@@ -125,26 +170,6 @@ export const ServerPicker: FC<ServerPickerProps> = ({ refreshKey }) => {
   }
 
   const activeProfile = profiles.find((p) => p.id === activeId);
-
-  const dropdownOptions = profiles.map((profile) => ({
-    data: profile.id,
-    label: (
-      <span style={rowStyle}>
-        <span
-          style={{
-            overflow: 'hidden',
-            textOverflow: 'ellipsis',
-            whiteSpace: 'nowrap',
-          }}
-        >
-          {profileLabel(profile)}
-        </span>
-        <span style={{ color: latencyColor(profile.latencyMs), fontVariant: 'tabular-nums' }}>
-          {latencyText(profile)}
-        </span>
-      </span>
-    ),
-  }));
 
   // Render refreshed labels instead of Steam's cached selected option.
   const activeOption = dropdownOptions.find((option) => option.data === activeId);

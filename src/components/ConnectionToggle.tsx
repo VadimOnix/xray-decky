@@ -10,6 +10,7 @@ interface ConnectionToggleProps {
 
 export const ConnectionToggle: FC<ConnectionToggleProps> = ({ status, onToggle }) => {
   const [loading, setLoading] = useState(false);
+  const [pendingEnable, setPendingEnable] = useState<boolean | null>(null);
   const [error, setError] = useState<string | null>(null);
   const leftDescriptionStyle = { display: 'block', textAlign: 'left' } as const;
 
@@ -24,13 +25,14 @@ export const ConnectionToggle: FC<ConnectionToggleProps> = ({ status, onToggle }
       return t('conn.blockedDesc');
     }
     if (loading) {
-      return status === 'connecting' ? t('conn.connecting') : t('conn.disconnecting');
+      return pendingEnable ? t('conn.connecting') : t('conn.disconnecting');
     }
     return isEnabled ? t('conn.active') : t('conn.inactive');
-  }, [isEnabled, loading, status]);
+  }, [isEnabled, loading, pendingEnable, status]);
 
   const handleToggle = async (nextEnabled: boolean) => {
     setError(null);
+    setPendingEnable(nextEnabled);
     setLoading(true);
 
     try {
@@ -43,6 +45,7 @@ export const ConnectionToggle: FC<ConnectionToggleProps> = ({ status, onToggle }
       setError(t('conn.netErr'));
     } finally {
       setLoading(false);
+      setPendingEnable(null);
     }
   };
 

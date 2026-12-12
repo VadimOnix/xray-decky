@@ -1,7 +1,7 @@
 import { FC, useEffect, useState } from 'react';
 import { Focusable } from '@decky/ui';
 import { QRCodeSVG } from 'qrcode.react';
-import { getImportServerUrl, ImportServerUrlResponse } from '../services/api';
+import { getImportServerUrl } from '../services/api';
 import { HelpPopover } from './ui/HelpPopover';
 import type { HelpTopic } from '../types/ui';
 import { t } from '../utils/i18n';
@@ -9,6 +9,13 @@ import { t } from '../utils/i18n';
 interface QRImportBlockProps {
   helpTopicQr?: HelpTopic;
   helpTopicLan?: HelpTopic;
+}
+
+interface ValidImportUrl {
+  baseUrl: string;
+  path: string;
+  token?: string;
+  allowLan?: boolean;
 }
 
 const headerRowStyle = {
@@ -25,7 +32,7 @@ const headerLabelStyle = {
 };
 
 export const QRImportBlock: FC<QRImportBlockProps> = ({ helpTopicQr, helpTopicLan }) => {
-  const [urlInfo, setUrlInfo] = useState<ImportServerUrlResponse | null>(null);
+  const [urlInfo, setUrlInfo] = useState<ValidImportUrl | null>(null);
   const [error, setError] = useState<string | null>(null);
 
   useEffect(() => {
@@ -34,10 +41,23 @@ export const QRImportBlock: FC<QRImportBlockProps> = ({ helpTopicQr, helpTopicLa
     const fetchUrl = async () => {
       try {
         const res = await getImportServerUrl();
-        if (!cancelled) {
-          setUrlInfo(res);
-          setError(null);
+        if (cancelled) return;
+        if (
+          res.success === false ||
+          typeof res.baseUrl !== 'string' ||
+          typeof res.path !== 'string'
+        ) {
+          setError(res.error || t('common.netErr'));
+          setUrlInfo(null);
+          return;
         }
+        setUrlInfo({
+          baseUrl: res.baseUrl,
+          path: res.path,
+          token: res.token,
+          allowLan: res.allowLan,
+        });
+        setError(null);
       } catch (err: unknown) {
         if (!cancelled) {
           const errMsg = err instanceof Error ? err.message : String(err);
@@ -47,7 +67,7 @@ export const QRImportBlock: FC<QRImportBlockProps> = ({ helpTopicQr, helpTopicLa
       }
     };
 
-    fetchUrl();
+    void fetchUrl();
 
     return () => {
       cancelled = true;
@@ -78,6 +98,7 @@ export const QRImportBlock: FC<QRImportBlockProps> = ({ helpTopicQr, helpTopicLa
     );
   }
 
+  const lanAllowed = urlInfo.allowLan !== false;
   const baseImportUrl = urlInfo.baseUrl.replace(/\/$/, '') + urlInfo.path;
   const importUrl =
     baseImportUrl + (urlInfo.token ? `#token=${encodeURIComponent(urlInfo.token)}` : '');
@@ -90,18 +111,26 @@ export const QRImportBlock: FC<QRImportBlockProps> = ({ helpTopicQr, helpTopicLa
       </div>
       <p style={{ color: '#8f98a0', marginBottom: '12px' }}>{t('qr.desc')}</p>
 
-      {/* QR code section */}
-      <div
-        style={{
-          display: 'flex',
-          flexDirection: 'column',
-          alignItems: 'center',
-          gap: '8px',
-          marginBottom: '12px',
-        }}
-      >
-        <QRCodeSVG value={importUrl} size={180} level="M" />
-      </div>
+      {!lanAllowed && (
+        <p style={{ color: '#e8b339', marginBottom: '12px', fontSize: '13px' }}>
+          {t('admin.lanOffNote')}
+        </p>
+      )}
+
+      {/* QR code section (hidden when LAN access is disabled since 127.0.0.1 is unreachable from phones) */}
+      {lanAllowed && (
+        <div
+          style={{
+            display: 'flex',
+            flexDirection: 'column',
+            alignItems: 'center',
+            gap: '8px',
+            marginBottom: '12px',
+          }}
+        >
+          <QRCodeSVG value={importUrl} size={180} level="M" marginSize={4} />
+        </div>
+      )}
 
       <Focusable>
         <div
