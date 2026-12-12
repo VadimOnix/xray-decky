@@ -1,36 +1,34 @@
 """
-Kill Switch - Blocks all traffic when the proxy is (or should be) up.
+Kill Switch - Blocks non-tunnel internet traffic when the proxy is armed or down.
 
 Uses a dedicated firewall chain (XRAY_KILLSWITCH) hooked into OUTPUT on both
-IPv4 (iptables) and IPv6 (ip6tables) so the rules can always be removed cleanly,
-even after a plugin reload or crash where the in-memory state is gone.
+IPv4 (iptables) and IPv6 (ip6tables) so rules can always be removed cleanly,
+even after a plugin reload or crash where in-memory state is gone.
 
 While active, the chain permits only:
   * loopback (SOCKS/HTTP inbounds and local DNS live on 127.0.0.1),
-  * the TUN interface (game traffic entering the tunnel in TUN mode), and
-  * traffic owned by the uid xray-core runs under (root under the "root" plugin
-    flag) so the tunnel to the proxy server can be established/maintained.
-Everything else is dropped, so if the tunnel goes down user/app traffic cannot
-leak out the physical interface with the real address.
-
-Matching notes:
-  * We match by ``--uid-owner`` (the supported owner match) rather than
-    ``--pid-owner``, which was removed from the kernel's xt_owner and is
-    rejected by modern iptables ("owner match options" only lists uid/gid).
-  * The rule set is applied to both IPv4 and IPv6; IPv6 is best-effort (skipped
-    only when the ip6tables binary is entirely absent) so a leak cannot slip out
-    over IPv6 when the system has a v6 stack.
-  * NOTE: the exact permit set (interface/uid) has not been validated against a
-    real Steam Deck in TUN mode; see docs/ROADMAP.md Phase 0.
+  * the TUN interface (xray0 — game/app traffic entering the encrypted tunnel),
+  * sockets explicitly marked with PROXY_FWMARK (0x5852) by xray-core / sing-box
+    for the upstream proxy tunnel and bootstrap DNS (replacing the legacy
+    --uid-owner 0 rule that let every root process bypass the kill switch), and
+  * non-DNS local LAN, link-local, mDNS, and Steam Remote Play broadcast
+    traffic (after explicitly dropping unmarked UDP/TCP 53 and TCP 853), so the
+    phone Web Admin Panel (:8765), SSH, and LAN play remain reachable while
+    CGNAT (100.64.0.0/10) and all public internet traffic stay strictly dropped.
 """
 
-import asyncio
-import os
 import time
-from typing import Dict, Any, Optional, List, Tuple
+from typing import Any, Dict, List, Optional, Tuple
 
-# Keep in sync with backend.src.tun_manager.TUNManager.TUN_INTERFACE.
-TUN_INTERFACE = "xray0"
+from .net_env import (
+    LAN_IPV4_CIDRS,
+    LAN_IPV6_CIDRS,
+    PROXY_FWMARK_HEX,
+    TUN_INTERFACE,
+    ipv6_available,
+    is_iptables_unavailable,
+    run_iptables,
+)
 
 # Dedicated chain name. Keeping our rules in their own chain means teardown is a
 # surgical flush+delete that never touches the user's own firewall rules, and is
@@ -38,28 +36,22 @@ TUN_INTERFACE = "xray0"
 # (e.g. after the plugin was reloaded while the kill switch was active).
 CHAIN = "XRAY_KILLSWITCH"
 
-# iptables/ip6tables binaries (IPv4 is required; IPv6 is best-effort).
+# iptables/ip6tables binaries (IPv4 is required; IPv6 is skipped cleanly when
+# disabled or unsupported on legacy or iptables-nft kernels).
 _IPV4 = "iptables"
 _IPV6 = "ip6tables"
-
-# Seconds to wait for the xtables lock so a concurrent firewall manager
-# (NetworkManager, docker, ...) does not make our commands spuriously fail.
-_LOCK_WAIT = "5"
 
 # How many times to retry removing the OUTPUT->CHAIN jump. A previous session
 # that crashed before cleanup could have left more than one jump in place.
 _MAX_JUMP_DELETES = 10
 
-# Return code from _run when the binary itself is missing.
-_RC_NO_BINARY = 127
-
 
 class KillSwitch:
     """
-    Manages kill switch functionality using a dedicated firewall chain.
+    Manages kill switch functionality using a dedicated fwmark-based firewall chain.
 
-    When activated, blocks all outgoing traffic except loopback, the TUN
-    interface, and traffic owned by the xray-core uid.
+    When activated, blocks all outgoing internet and DNS traffic except loopback,
+    the TUN interface, fwmarked proxy-core sockets, and non-DNS local LAN peers.
     """
 
     def __init__(self):
@@ -67,100 +59,91 @@ class KillSwitch:
         self.is_active: bool = False
         self.activated_at: Optional[float] = None
         self.xray_process_id: Optional[int] = None
-        self.allow_uid: Optional[int] = None
 
     async def _run(self, cmd: str, args: List[str]) -> Tuple[int, str]:
-        """
-        Run an iptables/ip6tables command.
+        """Run an iptables/ip6tables command with scrubbed env and bounded timeout."""
+        return await run_iptables(cmd, args, timeout=10.0)
 
-        Args:
-            cmd: "iptables" or "ip6tables".
-            args: arguments (without the leading binary name); "-w <n>" for the
-                  xtables lock is prepended automatically.
-
-        Returns:
-            Tuple of (returncode, stderr text). returncode _RC_NO_BINARY means
-            the binary was not found (e.g. no IPv6 stack).
-        """
-        try:
-            process = await asyncio.create_subprocess_exec(
-                cmd,
-                "-w",
-                _LOCK_WAIT,
-                *args,
-                stdout=asyncio.subprocess.PIPE,
-                stderr=asyncio.subprocess.PIPE,
-            )
-            _, stderr = await process.communicate()
-            return process.returncode or 0, stderr.decode("utf-8", errors="ignore")
-        except FileNotFoundError:
-            return _RC_NO_BINARY, f"{cmd} command not found"
-        except Exception as e:  # pragma: no cover - defensive
-            return 1, str(e)
-
-    def _chain_rules(self) -> List[List[str]]:
-        """The ACCEPT/DROP rules that go inside the chain, in order."""
-        return [
+    def _chain_rules(self, cmd: str) -> List[List[str]]:
+        """The ACCEPT/DROP rules that go inside the chain, in exact order."""
+        rules: List[List[str]] = [
             ["-A", CHAIN, "-o", "lo", "-j", "ACCEPT"],
             ["-A", CHAIN, "-o", TUN_INTERFACE, "-j", "ACCEPT"],
-            ["-A", CHAIN, "-m", "owner", "--uid-owner", str(self.allow_uid), "-j", "ACCEPT"],
-            ["-A", CHAIN, "-j", "DROP"],
+            ["-A", CHAIN, "-m", "mark", "--mark", PROXY_FWMARK_HEX, "-j", "ACCEPT"],
+            # Block unmarked DNS/DoT before permitting LAN CIDRs so router DNS
+            # (192.168.x.1:53 / fe80::1:53) cannot leak in plaintext.
+            ["-A", CHAIN, "-p", "udp", "--dport", "53", "-j", "DROP"],
+            ["-A", CHAIN, "-p", "tcp", "--dport", "53", "-j", "DROP"],
+            ["-A", CHAIN, "-p", "tcp", "--dport", "853", "-j", "DROP"],
         ]
+        cidrs = LAN_IPV6_CIDRS if cmd == _IPV6 else LAN_IPV4_CIDRS
+        for cidr in cidrs:
+            rules.append(["-A", CHAIN, "-d", cidr, "-j", "ACCEPT"])
+        rules.append(["-A", CHAIN, "-j", "DROP"])
+        return rules
 
     async def _apply_family(self, cmd: str, required: bool) -> Optional[str]:
         """
         Build and hook the chain for one address family.
 
-        Returns None on success, or an error string on failure. When the binary
-        is absent and the family is not required (IPv6), returns None (skip).
+        Returns None on success (or graceful skip for unavailable IPv6 on legacy
+        or iptables-nft kernels), or an error string on failure.
         """
-        # Probe for the binary first so a missing ip6tables is a clean skip.
+        if not required and not ipv6_available():
+            return None
+
+        # Probe for binary / table support first so disabled IPv6 skips cleanly.
         rc, err = await self._run(cmd, ["-F", CHAIN])
-        if rc == _RC_NO_BINARY:
-            return None if not required else err
-        # -F failing because the chain does not exist yet is fine; create it.
+        if is_iptables_unavailable(rc, err):
+            return None if not required else (err or f"{cmd} unavailable")
+
         await self._run(cmd, ["-N", CHAIN])
         rc, err = await self._run(cmd, ["-F", CHAIN])
         if rc != 0:
-            return err
+            if not required and is_iptables_unavailable(rc, err):
+                return None
+            return err or f"{cmd} -F {CHAIN} failed"
 
-        for rule in self._chain_rules():
+        for rule in self._chain_rules(cmd):
             rc, err = await self._run(cmd, rule)
             if rc != 0:
-                return err
+                if not required and is_iptables_unavailable(rc, err):
+                    return None
+                return err or f"{cmd} rule failed"
 
         # Hook the chain into OUTPUT, avoiding a duplicate jump if one exists.
         rc, _ = await self._run(cmd, ["-C", "OUTPUT", "-j", CHAIN])
         if rc != 0:
             rc, err = await self._run(cmd, ["-I", "OUTPUT", "1", "-j", CHAIN])
             if rc != 0:
-                return err
+                if not required and is_iptables_unavailable(rc, err):
+                    return None
+                return err or f"{cmd} OUTPUT hook failed"
         return None
 
     async def activate(self, xray_process_id: int) -> Dict[str, Any]:
         """
-        Activate kill switch.
+        Activate (or verify already-active) kill switch.
 
         Args:
-            xray_process_id: PID of xray-core (kept for status/logging; the rules
-                             match by uid, so they survive an xray restart).
+            xray_process_id: PID of proxy core (kept for status/logging; rules
+                             match by PROXY_FWMARK, surviving core restarts).
 
         Returns:
             Dictionary with activation result.
         """
         try:
-            if self.is_active:
-                # Rules match by uid, not pid, so a new pid needs no rule change.
+            if self.is_active and await self._chain_still_hooked():
+                # Already hooked: update PID without tearing down the chain
+                # (zero leak gap during proactive-arm -> crash transitions).
                 self.xray_process_id = xray_process_id
                 return {"success": True, "message": "Kill switch already active"}
 
-            self.allow_uid = os.geteuid()
-
             # Always start from a clean slate: a prior session may have left the
-            # chain or an OUTPUT jump behind.
+            # chain or duplicate OUTPUT jumps behind.
             await self._teardown()
 
-            # IPv4 is required; IPv6 is best-effort (skipped only if absent).
+            # IPv4 is required; IPv6 is best-effort (skipped cleanly if disabled/absent).
             err = await self._apply_family(_IPV4, required=True)
             if err is None:
                 err = await self._apply_family(_IPV6, required=False)
@@ -193,24 +176,16 @@ class KillSwitch:
 
         Safe to call at any time, including after a plugin reload when the
         in-memory rule state was lost: teardown targets the named chain, not
-        tracked rule numbers. Reports failure (instead of a false success) if the
-        chain is still hooked into OUTPUT afterwards, so the UI cannot show
-        "off" while traffic is still blocked.
-
-        Returns:
-            Dictionary with deactivation result.
+        tracked rule numbers. Reports failure and preserves ``is_active = True``
+        if the chain is still hooked into OUTPUT afterwards, so the UI cannot
+        claim "off" while traffic is still blocked.
         """
         try:
             await self._teardown()
 
             still_hooked = await self._chain_still_hooked()
-
-            self.is_active = False
-            self.activated_at = None
-            self.xray_process_id = None
-            self.allow_uid = None
-
             if still_hooked:
+                self.is_active = True
                 return {
                     "success": False,
                     "error": (
@@ -220,6 +195,10 @@ class KillSwitch:
                     ),
                     "errorCode": "IPTABLES_FAILED",
                 }
+
+            self.is_active = False
+            self.activated_at = None
+            self.xray_process_id = None
             return {"success": True}
 
         except Exception as e:
@@ -237,13 +216,12 @@ class KillSwitch:
         success. This is the operation that actually unblocks traffic, so it must
         never raise.
         """
-        for cmd in (_IPV4, _IPV6):
-            # Remove all jumps from OUTPUT (duplicates possible from a prior run).
+        families = (_IPV4, _IPV6) if ipv6_available() else (_IPV4,)
+        for cmd in families:
             for _ in range(_MAX_JUMP_DELETES):
                 rc, _err = await self._run(cmd, ["-D", "OUTPUT", "-j", CHAIN])
                 if rc != 0:
                     break
-            # Flush and delete the chain. Ignore errors (chain may not exist).
             await self._run(cmd, ["-F", CHAIN])
             await self._run(cmd, ["-X", CHAIN])
 
@@ -253,7 +231,8 @@ class KillSwitch:
 
     async def _chain_still_hooked(self) -> bool:
         """True if the OUTPUT->CHAIN jump still exists on any present family."""
-        for cmd in (_IPV4, _IPV6):
+        families = (_IPV4, _IPV6) if ipv6_available() else (_IPV4,)
+        for cmd in families:
             rc, _ = await self._run(cmd, ["-C", "OUTPUT", "-j", CHAIN])
             if rc == 0:
                 return True
