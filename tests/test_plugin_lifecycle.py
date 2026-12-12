@@ -596,3 +596,69 @@ def test_get_tun_mode_status_caches_unprivileged_check_across_polls(
     assert module.settings.getSetting("tunMode")["privilegeCheckAt"] > 0
 
 
+def test_main_does_not_block_on_slow_xray_download(plugin_module, monkeypatch):
+    """
+    _main() must return immediately and start the HTTPS server while xray-core
+    downloads in a background task; toggle_connection(True) awaits it outside
+    _connection_lock, and _unload() cancels it cleanly.
+    """
+    module = plugin_module
+    plugin = module.Plugin()
+    dl_started = asyncio.Event()
+    dl_release = asyncio.Event()
+    server_started = False
+
+    async def slow_ensure():
+        dl_started.set()
+        await dl_release.wait()
+        return {"success": True, "alreadyPresent": True}
+
+    async def fake_start_server():
+        nonlocal server_started
+        server_started = True
+
+    monkeypatch.setattr(plugin, "_ensure_xray_binary", slow_ensure)
+    monkeypatch.setattr(plugin, "_start_import_server", fake_start_server)
+    monkeypatch.setattr(plugin, "_subscription_refresh_loop", AsyncMock())
+    monkeypatch.setattr(
+        module.kill_switch, "deactivate", AsyncMock(return_value={"success": True})
+    )
+    monkeypatch.setattr(
+        module.system_proxy_manager,
+        "clear_system_proxy",
+        AsyncMock(return_value={"success": True}),
+    )
+    monkeypatch.setattr(
+        module.tun_manager, "remove_system_route", AsyncMock(return_value={"success": True})
+    )
+    monkeypatch.setattr(
+        module.tun_manager, "cleanup_tun_interface", AsyncMock(return_value={"success": True})
+    )
+
+    async def scenario():
+        # _main() must NOT block on slow_ensure().
+        await asyncio.wait_for(plugin._main(), timeout=0.5)
+        assert server_started is True
+        await asyncio.wait_for(dl_started.wait(), timeout=0.5)
+        assert plugin._xray_ensure_task is not None
+        assert not plugin._xray_ensure_task.done()
+
+        # Calling toggle_connection(True) while _xray_ensure_task is running
+        # awaits it outside _connection_lock; Disconnect cancels the wait without
+        # cancelling the shielded background ensure task.
+        conn_task = asyncio.create_task(plugin.toggle_connection(True))
+        await asyncio.sleep(0.05)
+        assert not plugin._get_connection_lock().locked()
+        disc = await asyncio.wait_for(plugin.toggle_connection(False), timeout=1.0)
+        assert disc["success"] is True
+        await asyncio.wait_for(conn_task, timeout=1.0)
+        assert not plugin._xray_ensure_task.done()
+
+        # _unload() must cancel the background ensure task cleanly without hanging.
+        await asyncio.wait_for(plugin._unload(), timeout=1.0)
+        assert plugin._xray_ensure_task is None
+
+    asyncio.run(scenario())
+
+
+

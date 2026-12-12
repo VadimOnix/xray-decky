@@ -246,6 +246,7 @@ class Plugin:
         self._supervisor: Optional[XraySupervisor] = None
         self._connect_in_progress: bool = False
         self._pending_binary_task: Optional[asyncio.Task] = None
+        self._xray_ensure_task: Optional[asyncio.Task] = None
         self._connect_generation: int = 0
 
         # Remove leftover generated core configs from any prior crash/SIGKILL.
@@ -275,12 +276,13 @@ class Plugin:
                     settings.setSetting("killSwitch", kill_switch_pref)
                 settings.commit()
 
-        # Ensure the xray-core binary is present. On SteamOS the plugin's bin/
-        # can be wiped on reboot/system update, so re-download it if missing.
-        await self._ensure_xray_binary()
-
-        # Start import HTTPS server (TLS self-signed cert so Paste works from any device).
+        # Start import HTTPS server immediately without waiting on any network
+        # download of xray-core so Decky boot never stalls on offline/slow Wi-Fi.
         await self._start_import_server()
+
+        # Self-heal xray-core in the background; toggle_connection(True) awaits
+        # this task (outside _connection_lock) if it is still running.
+        self._xray_ensure_task = asyncio.create_task(self._ensure_xray_binary())
 
         # Background subscription auto-refresh. Off unless the user set an
         # interval, so this is a no-op for everyone else. It only re-fetches
@@ -314,7 +316,9 @@ class Plugin:
             try:
                 rt_path = Path(runtime_dir)
                 rt_path.mkdir(parents=True, exist_ok=True)
-                cert_path, key_path = ensure_cert_key(rt_path)
+                cert_path, key_path = await asyncio.to_thread(
+                    ensure_cert_key, rt_path
+                )
                 ssl_context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
                 try:
                     ssl_context.load_cert_chain(str(cert_path), str(key_path))
@@ -323,7 +327,9 @@ class Plugin:
                     # between the two atomic renames during renewal).
                     cert_path.unlink(missing_ok=True)
                     key_path.unlink(missing_ok=True)
-                    cert_path, key_path = ensure_cert_key(rt_path)
+                    cert_path, key_path = await asyncio.to_thread(
+                        ensure_cert_key, rt_path
+                    )
                     ssl_context.load_cert_chain(str(cert_path), str(key_path))
                 ssl_context.minimum_version = ssl.TLSVersion.TLSv1_2
             except Exception as e:
@@ -584,6 +590,7 @@ class Plugin:
         self._connect_generation = getattr(self, "_connect_generation", 0) + 1
         await self._stop_supervisor()
         await self._cancel_task_attr("_refresh_task")
+        await self._cancel_task_attr("_xray_ensure_task")
         await self._cancel_task_attr("_pending_binary_task")
 
         runner = getattr(self, "_import_runner", None)
@@ -729,7 +736,7 @@ class Plugin:
             allow_lan = lan_access_enabled(settings)
             # With LAN access off the server only listens on loopback, so a
             # LAN URL would be dead — be honest and point at localhost.
-            host = _get_lan_ip() if allow_lan else "127.0.0.1"
+            host = await asyncio.to_thread(_get_lan_ip) if allow_lan else "127.0.0.1"
             base_url = f"https://{host}:{port}"
             return {
                 "baseUrl": base_url,
@@ -755,7 +762,7 @@ class Plugin:
             port = int(import_server_config.get("port", 8765))
             port = max(1024, min(65535, port))
             allow_lan = lan_access_enabled(settings)
-            host = _get_lan_ip() if allow_lan else "127.0.0.1"
+            host = await asyncio.to_thread(_get_lan_ip) if allow_lan else "127.0.0.1"
             return {
                 "baseUrl": f"https://{host}:{port}",
                 "path": "/admin",
@@ -868,14 +875,18 @@ class Plugin:
                     ErrorCode.INVALID_CONFIG, "Profile not found"
                 )
 
-            # Pre-ensure sing-box outside _connection_lock if switching to a
-            # sing-box profile while connected so downloads never hold the lock.
+            # Pre-ensure target core outside _connection_lock if switching
+            # while connected so downloads never hold the lock.
             if get_connection_state().status == ConnectionStatus.CONNECTED:
                 required_core = target.get("core") or core_for_protocol(
                     target.get("protocol", "vless")
                 )
                 if required_core == "sing-box":
                     await self._ensure_singbox_binary()
+                else:
+                    xray_task = getattr(self, "_xray_ensure_task", None)
+                    if xray_task is not None and not xray_task.done():
+                        await asyncio.shield(xray_task)
 
             async with self._get_connection_lock():
                 was_connected = (
@@ -997,7 +1008,7 @@ class Plugin:
     ) -> Dict[str, Any]:
         """
         TCPing one stored profile, or all profiles when no id is supplied.
-        Persist results without changing the active profile.
+        Persist results in a single commit without changing the active profile.
 
         Returns:
             { 'success': bool, 'results': { profileId: ms | None } }
@@ -1013,8 +1024,7 @@ class Plugin:
                     )
                 profiles = [profile]
             results = await test_profiles(profiles)
-            for tested_id, latency_ms in results.items():
-                profile_store.set_latency(tested_id, latency_ms)
+            profile_store.set_latencies(results)
             return create_success_response({"results": results})
         except Exception as e:
             return create_error_response(
@@ -1744,6 +1754,35 @@ class Plugin:
                                 return create_error_response(
                                     ErrorCode.PROCESS_FAILED, msg
                                 )
+                        else:
+                            xray_task = getattr(self, "_xray_ensure_task", None)
+                            if xray_task is not None and not xray_task.done():
+                                async def _wait_xray() -> Any:
+                                    return await asyncio.shield(xray_task)
+
+                                task = asyncio.create_task(_wait_xray())
+                                self._pending_binary_task = task
+                                try:
+                                    await task
+                                except asyncio.CancelledError:
+                                    current = asyncio.current_task()
+                                    if current is not None and current.cancelling():
+                                        task.cancel()
+                                        raise
+                                    if (
+                                        connection_state.status
+                                        == ConnectionStatus.CONNECTING
+                                    ):
+                                        connection_state.set_disconnected()
+                                    return create_success_response(
+                                        {"status": "disconnected"}
+                                    )
+                                finally:
+                                    if (
+                                        getattr(self, "_pending_binary_task", None)
+                                        is task
+                                    ):
+                                        self._pending_binary_task = None
 
                     async with self._get_connection_lock():
                         # If Disconnect or teardown ran while the download was

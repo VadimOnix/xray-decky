@@ -249,3 +249,23 @@ def test_rename_subscription_clamps_to_max_len():
     assert store.rename_subscription("A" * (MAX_SUBSCRIPTION_NAME_LEN + 50)) is True
     assert len(store.get_subscription()["name"]) == MAX_SUBSCRIPTION_NAME_LEN
 
+
+def test_set_latencies_batches_single_commit():
+    settings = _FakeSettings()
+    store = ProfileStore(settings)
+    id1 = store.add(_profile("a.example.com"), make_active=False)
+    id2 = store.add(_profile("b.example.com"), make_active=False)
+    id3 = store.add(_profile("c.example.com"), make_active=False)
+
+    before_commits = settings.commits
+    store.set_latencies({})
+    assert settings.commits == before_commits
+
+    store.set_latencies({id1: 15, id2: None, id3: 42, "nonexistent": 99})
+    assert settings.commits == before_commits + 1
+    assert store.get(id1)["latencyMs"] == 15
+    assert store.get(id2)["latencyMs"] is None
+    assert store.get(id2)["latencyTestedAt"] > 0
+    assert store.get(id3)["latencyMs"] == 42
+
+

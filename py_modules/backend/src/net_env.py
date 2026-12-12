@@ -72,6 +72,7 @@ def system_ca_bundle() -> Optional[str]:
     return None
 
 
+@lru_cache(maxsize=1)
 def client_ssl_context() -> ssl.SSLContext:
     """
     A verifying SSL context pinned to the system trust store.
