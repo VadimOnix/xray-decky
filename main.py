@@ -246,6 +246,7 @@ class Plugin:
         self._supervisor: Optional[XraySupervisor] = None
         self._connect_in_progress: bool = False
         self._pending_binary_task: Optional[asyncio.Task] = None
+        self._xray_ensure_task: Optional[asyncio.Task] = None
         self._connect_generation: int = 0
 
         # Remove leftover generated core configs from any prior crash/SIGKILL.
@@ -275,12 +276,13 @@ class Plugin:
                     settings.setSetting("killSwitch", kill_switch_pref)
                 settings.commit()
 
-        # Ensure the xray-core binary is present. On SteamOS the plugin's bin/
-        # can be wiped on reboot/system update, so re-download it if missing.
-        await self._ensure_xray_binary()
-
-        # Start import HTTPS server (TLS self-signed cert so Paste works from any device).
+        # Start import HTTPS server immediately without waiting on any network
+        # download of xray-core so Decky boot never stalls on offline/slow Wi-Fi.
         await self._start_import_server()
+
+        # Self-heal xray-core in the background; toggle_connection(True) awaits
+        # this task (outside _connection_lock) if it is still running.
+        self._xray_ensure_task = asyncio.create_task(self._ensure_xray_binary())
 
         # Background subscription auto-refresh. Off unless the user set an
         # interval, so this is a no-op for everyone else. It only re-fetches
@@ -314,7 +316,9 @@ class Plugin:
             try:
                 rt_path = Path(runtime_dir)
                 rt_path.mkdir(parents=True, exist_ok=True)
-                cert_path, key_path = ensure_cert_key(rt_path)
+                cert_path, key_path = await asyncio.to_thread(
+                    ensure_cert_key, rt_path
+                )
                 ssl_context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
                 try:
                     ssl_context.load_cert_chain(str(cert_path), str(key_path))
@@ -323,7 +327,9 @@ class Plugin:
                     # between the two atomic renames during renewal).
                     cert_path.unlink(missing_ok=True)
                     key_path.unlink(missing_ok=True)
-                    cert_path, key_path = ensure_cert_key(rt_path)
+                    cert_path, key_path = await asyncio.to_thread(
+                        ensure_cert_key, rt_path
+                    )
                     ssl_context.load_cert_chain(str(cert_path), str(key_path))
                 ssl_context.minimum_version = ssl.TLSVersion.TLSv1_2
             except Exception as e:
@@ -584,6 +590,7 @@ class Plugin:
         self._connect_generation = getattr(self, "_connect_generation", 0) + 1
         await self._stop_supervisor()
         await self._cancel_task_attr("_refresh_task")
+        await self._cancel_task_attr("_xray_ensure_task")
         await self._cancel_task_attr("_pending_binary_task")
 
         runner = getattr(self, "_import_runner", None)
@@ -729,7 +736,7 @@ class Plugin:
             allow_lan = lan_access_enabled(settings)
             # With LAN access off the server only listens on loopback, so a
             # LAN URL would be dead — be honest and point at localhost.
-            host = _get_lan_ip() if allow_lan else "127.0.0.1"
+            host = await asyncio.to_thread(_get_lan_ip) if allow_lan else "127.0.0.1"
             base_url = f"https://{host}:{port}"
             return {
                 "baseUrl": base_url,
@@ -755,7 +762,7 @@ class Plugin:
             port = int(import_server_config.get("port", 8765))
             port = max(1024, min(65535, port))
             allow_lan = lan_access_enabled(settings)
-            host = _get_lan_ip() if allow_lan else "127.0.0.1"
+            host = await asyncio.to_thread(_get_lan_ip) if allow_lan else "127.0.0.1"
             return {
                 "baseUrl": f"https://{host}:{port}",
                 "path": "/admin",
@@ -868,14 +875,20 @@ class Plugin:
                     ErrorCode.INVALID_CONFIG, "Profile not found"
                 )
 
-            # Pre-ensure sing-box outside _connection_lock if switching to a
-            # sing-box profile while connected so downloads never hold the lock.
+            # Pre-ensure target core outside _connection_lock if switching
+            # while connected so downloads never hold the lock.
             if get_connection_state().status == ConnectionStatus.CONNECTED:
                 required_core = target.get("core") or core_for_protocol(
                     target.get("protocol", "vless")
                 )
                 if required_core == "sing-box":
                     await self._ensure_singbox_binary()
+                else:
+                    xray_task = getattr(self, "_xray_ensure_task", None)
+                    if xray_task is not None and not xray_task.done():
+                        await asyncio.shield(xray_task)
+                    elif not os.path.exists(xray_manager.xray_binary_path):
+                        await self._ensure_xray_binary()
 
             async with self._get_connection_lock():
                 was_connected = (
@@ -997,7 +1010,7 @@ class Plugin:
     ) -> Dict[str, Any]:
         """
         TCPing one stored profile, or all profiles when no id is supplied.
-        Persist results without changing the active profile.
+        Persist results in a single commit without changing the active profile.
 
         Returns:
             { 'success': bool, 'results': { profileId: ms | None } }
@@ -1013,8 +1026,7 @@ class Plugin:
                     )
                 profiles = [profile]
             results = await test_profiles(profiles)
-            for tested_id, latency_ms in results.items():
-                profile_store.set_latency(tested_id, latency_ms)
+            profile_store.set_latencies(results)
             return create_success_response({"results": results})
         except Exception as e:
             return create_error_response(
@@ -1149,7 +1161,7 @@ class Plugin:
             }
         """
         try:
-            result = await tun_manager.check_privileges()
+            result = await tun_manager.check_privileges(force=True)
 
             # Update TUN mode preference with privilege status
             tun_pref = settings.getSetting("tunMode", {})
@@ -1175,6 +1187,9 @@ class Plugin:
         """
         Get TUN mode preference and status.
 
+        Re-checks privileges at most once per process startup or once per hour
+        and persists the timestamp so polling every 2 s never re-runs checks.
+
         Returns:
             {
                 'enabled': bool,
@@ -1188,13 +1203,20 @@ class Plugin:
             enabled = tun_pref.get("enabled", False)
             has_privileges = tun_pref.get("hasPrivileges", False)
 
-            # Check current privileges if not checked recently
             if (
-                not has_privileges
+                tun_manager.last_check is None
                 or tun_pref.get("privilegeCheckAt", 0) < time.time() - 3600
             ):
                 privilege_result = await tun_manager.check_privileges()
                 has_privileges = privilege_result.get("hasPrivileges", False)
+                tun_pref["hasPrivileges"] = has_privileges
+                tun_pref["privilegeCheckAt"] = int(time.time())
+                if "error" in privilege_result:
+                    tun_pref["privilegeError"] = privilege_result["error"]
+                else:
+                    tun_pref.pop("privilegeError", None)
+                settings.setSetting("tunMode", tun_pref)
+                settings.commit()
 
             tun_status = tun_manager.get_status()
             tun_interface = tun_status.get("tunInterface")
@@ -1241,8 +1263,8 @@ class Plugin:
         """
         async with self._get_connection_lock():
             try:
-                # Check privileges first
-                privilege_result = await tun_manager.check_privileges()
+                # Re-check privileges live on explicit user toggle.
+                privilege_result = await tun_manager.check_privileges(force=True)
                 has_privileges = privilege_result.get("hasPrivileges", False)
 
                 if enabled and not has_privileges:
@@ -1255,6 +1277,7 @@ class Plugin:
                 tun_pref = settings.getSetting("tunMode", {})
                 tun_pref["enabled"] = enabled
                 tun_pref["hasPrivileges"] = has_privileges
+                tun_pref["privilegeCheckAt"] = int(time.time())
                 if enabled:
                     tun_pref["lastEnabledAt"] = int(time.time())
                 else:
@@ -1733,6 +1756,59 @@ class Plugin:
                                 return create_error_response(
                                     ErrorCode.PROCESS_FAILED, msg
                                 )
+                        else:
+                            xray_task = getattr(self, "_xray_ensure_task", None)
+                            xray_running = xray_task is not None and not xray_task.done()
+                            need_xray = xray_running or not os.path.exists(
+                                xray_manager.xray_binary_path
+                            )
+                            if need_xray:
+                                async def _ensure_or_wait_xray() -> Any:
+                                    if xray_running:
+                                        return await asyncio.shield(xray_task)
+                                    return await self._ensure_xray_binary()
+
+                                task = asyncio.create_task(_ensure_or_wait_xray())
+                                self._pending_binary_task = task
+                                try:
+                                    ensure_result = await task
+                                except asyncio.CancelledError:
+                                    current = asyncio.current_task()
+                                    if current is not None and current.cancelling():
+                                        task.cancel()
+                                        raise
+                                    if (
+                                        connection_state.status
+                                        == ConnectionStatus.CONNECTING
+                                    ):
+                                        connection_state.set_disconnected()
+                                    return create_success_response(
+                                        {"status": "disconnected"}
+                                    )
+                                finally:
+                                    if (
+                                        getattr(self, "_pending_binary_task", None)
+                                        is task
+                                    ):
+                                        self._pending_binary_task = None
+
+                                if (
+                                    isinstance(ensure_result, dict)
+                                    and not ensure_result.get("success")
+                                    and not os.path.exists(xray_manager.xray_binary_path)
+                                ):
+                                    msg = (
+                                        "xray-core binary could not be downloaded: "
+                                        f"{ensure_result.get('error', 'unknown error')}. "
+                                        "Check the network connection and try again."
+                                    )
+                                    async with self._get_connection_lock():
+                                        connection_state.set_error(
+                                            msg, ErrorCode.PROCESS_FAILED
+                                        )
+                                    return create_error_response(
+                                        ErrorCode.PROCESS_FAILED, msg
+                                    )
 
                     async with self._get_connection_lock():
                         # If Disconnect or teardown ran while the download was

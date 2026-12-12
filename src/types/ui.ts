@@ -32,6 +32,7 @@ export interface OptionsState {
   tunEnabled: boolean;
   tunHasPrivileges: boolean;
   tunActive: boolean;
+  tunInterface?: string | null;
   killSwitchEnabled: boolean;
   killSwitchActive: boolean;
   killSwitchActivatedAt?: number;
@@ -43,5 +44,5 @@ export interface PluginPanelState {
   connection: ConnectionState;
   options: OptionsState;
   isLoading: boolean;
-  lastUpdatedAt?: number;
+  configVersion: number;
 }

@@ -41,7 +41,6 @@ const en: Dict = {
 
   'servers.offline': 'offline',
   'servers.unnamed': 'Unnamed server',
-  'servers.menuLabel': 'Servers',
   'servers.ping': 'Ping',
   'servers.pingAll': 'Ping All',
   'servers.pingSelect': 'Select a server to ping',
@@ -196,7 +195,6 @@ const ru: Dict = {
 
   'servers.offline': 'недоступен',
   'servers.unnamed': 'Без имени',
-  'servers.menuLabel': 'Серверы',
   'servers.ping': 'Пинг',
   'servers.pingAll': 'Пинговать все',
   'servers.pingSelect': 'Выберите сервер для проверки',

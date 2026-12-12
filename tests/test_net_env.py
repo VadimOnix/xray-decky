@@ -68,17 +68,25 @@ def test_client_ssl_context_pins_the_system_bundle():
         def load_verify_locations(self, cafile=None, **_kw):
             loaded.append(cafile)
 
-    with patch.object(net_env, "system_ca_bundle", lambda: "/etc/ssl/ca.pem"):
-        with patch("ssl.create_default_context", lambda: _Ctx()):
-            ctx = net_env.client_ssl_context()
+    net_env.client_ssl_context.cache_clear()
+    try:
+        with patch.object(net_env, "system_ca_bundle", lambda: "/etc/ssl/ca.pem"):
+            with patch("ssl.create_default_context", lambda: _Ctx()):
+                ctx = net_env.client_ssl_context()
+    finally:
+        net_env.client_ssl_context.cache_clear()
 
     assert ctx is not None
     assert loaded == ["/etc/ssl/ca.pem"]
 
 
 def test_client_ssl_context_falls_back_to_default_when_no_bundle_found():
-    with patch.object(net_env, "system_ca_bundle", lambda: None):
-        ctx = net_env.client_ssl_context()
+    net_env.client_ssl_context.cache_clear()
+    try:
+        with patch.object(net_env, "system_ca_bundle", lambda: None):
+            ctx = net_env.client_ssl_context()
+    finally:
+        net_env.client_ssl_context.cache_clear()
     # Still a usable context — never None, or callers would silently downgrade.
     assert isinstance(ctx, ssl.SSLContext)
     assert ctx.verify_mode == ssl.CERT_REQUIRED
@@ -92,6 +100,20 @@ def test_client_ssl_context_survives_an_unreadable_bundle():
         verify_mode = ssl.CERT_REQUIRED
         load_verify_locations = staticmethod(_boom)
 
-    with patch.object(net_env, "system_ca_bundle", lambda: "/etc/ssl/ca.pem"):
-        with patch("ssl.create_default_context", lambda: _Ctx()):
-            assert net_env.client_ssl_context() is not None
+    net_env.client_ssl_context.cache_clear()
+    try:
+        with patch.object(net_env, "system_ca_bundle", lambda: "/etc/ssl/ca.pem"):
+            with patch("ssl.create_default_context", lambda: _Ctx()):
+                assert net_env.client_ssl_context() is not None
+    finally:
+        net_env.client_ssl_context.cache_clear()
+
+
+def test_client_ssl_context_is_cached():
+    net_env.client_ssl_context.cache_clear()
+    try:
+        first = net_env.client_ssl_context()
+        second = net_env.client_ssl_context()
+        assert first is second
+    finally:
+        net_env.client_ssl_context.cache_clear()

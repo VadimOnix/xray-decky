@@ -139,3 +139,32 @@ def test_fetch_latest_tag_reads_multi_chunk_and_caps_oversize():
     )
     assert oversized is None
 
+
+def test_check_updates_fetches_in_parallel_preserving_order(monkeypatch):
+    """All 3 upstream queries must enter concurrently (barrier deadlocks if sequential)."""
+    monkeypatch.setattr(update_checker, "plugin_version", lambda: "2.3.2")
+
+    async def scenario():
+        entered = 0
+        all_entered = asyncio.Event()
+
+        async def barrier_fetch(_session, repo):
+            nonlocal entered
+            entered += 1
+            if entered >= 3:
+                all_entered.set()
+            await asyncio.wait_for(all_entered.wait(), timeout=0.5)
+            return {
+                update_checker.PLUGIN_REPO: "v2.4.0",
+                "XTLS/Xray-core": "v99.0.0",
+                "SagerNet/sing-box": "v99.0.0",
+            }.get(repo)
+
+        monkeypatch.setattr(update_checker, "_fetch_latest_tag", barrier_fetch)
+        result = await update_checker.check_updates(session=object())
+        assert [c["name"] for c in result] == ["xray-decky", "xray-core", "sing-box"]
+        assert all(c["updateAvailable"] is True for c in result)
+
+    asyncio.run(scenario())
+
+

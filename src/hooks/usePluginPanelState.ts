@@ -22,6 +22,7 @@ import {
   type ToggleTUNModeResponse,
   type VLESSConfig,
 } from '../services/api';
+import { t } from '../utils/i18n';
 import { getValidationErrorMessage, validateVLESSURL } from '../utils/validation';
 import type {
   ConnectionConfigSummary,
@@ -38,6 +39,7 @@ const emptyOptionsState: OptionsState = {
   tunEnabled: false,
   tunHasPrivileges: false,
   tunActive: false,
+  tunInterface: null,
   killSwitchEnabled: false,
   killSwitchActive: false,
 };
@@ -49,6 +51,36 @@ const emptyConnectionState: ConnectionState = {
 const emptyConfigSummary: ConnectionConfigSummary = {
   exists: false,
   isValid: false,
+};
+
+const sameConnection = (a: ConnectionState, b: ConnectionState): boolean =>
+  a.status === b.status &&
+  a.message === b.message &&
+  a.connectedAt === b.connectedAt &&
+  a.uptime === b.uptime;
+
+const sameOptions = (a: OptionsState, b: OptionsState): boolean =>
+  a.tunEnabled === b.tunEnabled &&
+  a.tunHasPrivileges === b.tunHasPrivileges &&
+  a.tunActive === b.tunActive &&
+  a.tunInterface === b.tunInterface &&
+  a.killSwitchEnabled === b.killSwitchEnabled &&
+  a.killSwitchActive === b.killSwitchActive &&
+  a.killSwitchActivatedAt === b.killSwitchActivatedAt;
+
+const sameConfigSummarySource = (a: VLESSConfig | null, b: VLESSConfig | null): boolean => {
+  if (a === b) return true;
+  if (!a || !b) return false;
+  return (
+    a.address === b.address &&
+    a.port === b.port &&
+    a.name === b.name &&
+    a.configType === b.configType &&
+    a.isValid === b.isValid &&
+    a.validationError === b.validationError &&
+    a.importedAt === b.importedAt &&
+    a.sourceUrl === b.sourceUrl
+  );
 };
 
 const deriveConfigSummary = (
@@ -90,20 +122,26 @@ export function usePluginPanelState(): PluginPanelState & PluginPanelActions {
   const [connection, setConnection] = useState<ConnectionState>(emptyConnectionState);
   const [options, setOptions] = useState<OptionsState>(emptyOptionsState);
   const [isLoading, setIsLoading] = useState(true);
-  const [lastUpdatedAt, setLastUpdatedAt] = useState<number | undefined>(undefined);
+  const [configVersion, setConfigVersion] = useState(0);
   const isMountedRef = useRef(true);
   const isVisible = useQuickAccessVisible();
 
   useEffect(() => {
+    isMountedRef.current = true;
     return () => {
       isMountedRef.current = false;
     };
   }, []);
 
   const applyConfigResult = useCallback((result: GetConfigResponse) => {
+    // Ignore transient RPC error payloads so we never flash SetupLayout on error.
+    if (result.success === false || typeof result.exists !== 'boolean') {
+      return;
+    }
     const exists = Boolean(result.exists && result.config);
+    const nextConfig = exists ? (result.config ?? null) : null;
     setConfigExists(exists);
-    setConfig(exists ? (result.config ?? null) : null);
+    setConfig((prev) => (sameConfigSummarySource(prev, nextConfig) ? prev : nextConfig));
   }, []);
 
   const refresh = useCallback(async () => {
@@ -118,21 +156,25 @@ export function usePluginPanelState(): PluginPanelState & PluginPanelActions {
       if (!isMountedRef.current) return;
 
       applyConfigResult(configResult);
-      setConnection({
+
+      const nextConnection: ConnectionState = {
         status: connectionResult.status,
         message: connectionResult.errorMessage,
         connectedAt: connectionResult.connectedAt,
         uptime: connectionResult.uptime,
-      });
-      setOptions({
+      };
+      setConnection((prev) => (sameConnection(prev, nextConnection) ? prev : nextConnection));
+
+      const nextOptions: OptionsState = {
         tunEnabled: tunResult.enabled === true,
         tunHasPrivileges: tunResult.hasPrivileges ?? false,
         tunActive: tunResult.isActive,
+        tunInterface: tunResult.tunInterface ?? null,
         killSwitchEnabled: killSwitchResult.enabled,
         killSwitchActive: killSwitchResult.isActive,
         killSwitchActivatedAt: killSwitchResult.activatedAt,
-      });
-      setLastUpdatedAt(Date.now());
+      };
+      setOptions((prev) => (sameOptions(prev, nextOptions) ? prev : nextOptions));
     } catch (error) {
       if (!isMountedRef.current) return;
       console.error('Failed to refresh plugin panel state:', error);
@@ -145,18 +187,26 @@ export function usePluginPanelState(): PluginPanelState & PluginPanelActions {
 
   useEffect(() => {
     if (!isVisible) return;
-    // refresh() fetches panel state; setState runs in its async callbacks
-    void refresh();
+    let cancelled = false;
+    let timer: ReturnType<typeof setTimeout> | undefined;
 
-    const interval = setInterval(() => {
-      void refresh();
-    }, POLL_INTERVAL_MS);
+    const tick = async () => {
+      await refresh();
+      if (!cancelled) {
+        timer = setTimeout(() => void tick(), POLL_INTERVAL_MS);
+      }
+    };
 
-    return () => clearInterval(interval);
+    void tick();
+    return () => {
+      cancelled = true;
+      if (timer !== undefined) clearTimeout(timer);
+    };
   }, [isVisible, refresh]);
 
   useEffect(() => {
     const listener = addEventListener(VLESS_CONFIG_UPDATED_EVENT, () => {
+      setConfigVersion((v) => v + 1);
       void refresh();
     });
 
@@ -177,20 +227,29 @@ export function usePluginPanelState(): PluginPanelState & PluginPanelActions {
       };
     }
 
-    const result = await importVLESSConfig(trimmed);
-    if (result.success && result.config) {
-      setConfigExists(true);
-      setConfig(result.config);
-    }
+    try {
+      const result = await importVLESSConfig(trimmed);
+      if (result.success && result.config) {
+        setConfigExists(true);
+        setConfig(result.config);
+        setConfigVersion((v) => v + 1);
+      }
 
-    if (!result.success && result.error) {
+      if (!result.success && result.error) {
+        return {
+          ...result,
+          error: getValidationErrorMessage(result.error),
+        };
+      }
+
+      return result;
+    } catch (error) {
+      console.error('Failed to save config:', error);
       return {
-        ...result,
-        error: getValidationErrorMessage(result.error),
+        success: false,
+        error: t('common.netErr'),
       };
     }
-
-    return result;
   }, []);
 
   const resetConfig = useCallback(async () => {
@@ -198,6 +257,7 @@ export function usePluginPanelState(): PluginPanelState & PluginPanelActions {
     if (result.success) {
       setConfigExists(false);
       setConfig(null);
+      setConfigVersion((v) => v + 1);
     }
     void refresh();
     return result;
@@ -255,7 +315,7 @@ export function usePluginPanelState(): PluginPanelState & PluginPanelActions {
     connection,
     options,
     isLoading,
-    lastUpdatedAt,
+    configVersion,
     refresh,
     saveConfig,
     resetConfig,

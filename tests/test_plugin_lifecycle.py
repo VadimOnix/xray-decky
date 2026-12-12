@@ -427,7 +427,7 @@ def test_deactivate_kill_switch_stops_supervisor_and_never_orphans_core(
 
     # Real sleeping fake core so we verify an actual OS process is never orphaned.
     fake_core = tmp_path / "sleep-core"
-    fake_core.write_text("#!/bin/sh\nsleep 30\n")
+    fake_core.write_text("#!/bin/sh\nexec sleep 30\n")
     fake_core.chmod(0o755)
     module.xray_manager.xray_binary_path = str(fake_core)
 
@@ -566,4 +566,158 @@ def test_unused_settings_rpcs_removed(plugin_module):
         "settings_setSetting",
     ):
         assert not hasattr(plugin_cls, name), f"{name} should be removed"
+
+
+def test_get_tun_mode_status_caches_unprivileged_check_across_polls(
+    plugin_module, monkeypatch
+):
+    module = plugin_module
+    plugin = module.Plugin()
+    calls = 0
+
+    async def fake_check(force=False):
+        nonlocal calls
+        calls += 1
+        module.tun_manager.last_check = 123.0
+        module.tun_manager.has_privileges = False
+        return {"hasPrivileges": False, "error": "no cap"}
+
+    monkeypatch.setattr(module.tun_manager, "check_privileges", fake_check)
+    module.tun_manager.last_check = None
+
+    async def scenario():
+        for _ in range(5):
+            st = await plugin.get_tun_mode_status()
+            assert st["hasPrivileges"] is False
+
+    asyncio.run(scenario())
+    # Must NOT re-check every poll even when hasPrivileges is False.
+    assert calls == 1
+    assert module.settings.getSetting("tunMode")["privilegeCheckAt"] > 0
+
+
+def test_main_does_not_block_on_slow_xray_download(plugin_module, monkeypatch):
+    """
+    _main() must return immediately and start the HTTPS server while xray-core
+    downloads in a background task; toggle_connection(True) awaits it outside
+    _connection_lock, and _unload() cancels it cleanly.
+    """
+    module = plugin_module
+    plugin = module.Plugin()
+    dl_started = asyncio.Event()
+    dl_release = asyncio.Event()
+    server_started = False
+
+    async def slow_ensure():
+        dl_started.set()
+        await dl_release.wait()
+        return {"success": True, "alreadyPresent": True}
+
+    async def fake_start_server():
+        nonlocal server_started
+        server_started = True
+
+    monkeypatch.setattr(plugin, "_ensure_xray_binary", slow_ensure)
+    monkeypatch.setattr(plugin, "_start_import_server", fake_start_server)
+    monkeypatch.setattr(plugin, "_subscription_refresh_loop", AsyncMock())
+    monkeypatch.setattr(
+        module.kill_switch, "deactivate", AsyncMock(return_value={"success": True})
+    )
+    monkeypatch.setattr(
+        module.system_proxy_manager,
+        "clear_system_proxy",
+        AsyncMock(return_value={"success": True}),
+    )
+    monkeypatch.setattr(
+        module.tun_manager, "remove_system_route", AsyncMock(return_value={"success": True})
+    )
+    monkeypatch.setattr(
+        module.tun_manager, "cleanup_tun_interface", AsyncMock(return_value={"success": True})
+    )
+
+    async def scenario():
+        # _main() must NOT block on slow_ensure().
+        await asyncio.wait_for(plugin._main(), timeout=0.5)
+        assert server_started is True
+        await asyncio.wait_for(dl_started.wait(), timeout=0.5)
+        assert plugin._xray_ensure_task is not None
+        assert not plugin._xray_ensure_task.done()
+
+        # Calling toggle_connection(True) while _xray_ensure_task is running
+        # awaits it outside _connection_lock; Disconnect cancels the wait without
+        # cancelling the shielded background ensure task.
+        conn_task = asyncio.create_task(plugin.toggle_connection(True))
+        await asyncio.sleep(0.05)
+        assert not plugin._get_connection_lock().locked()
+        disc = await asyncio.wait_for(plugin.toggle_connection(False), timeout=1.0)
+        assert disc["success"] is True
+        await asyncio.wait_for(conn_task, timeout=1.0)
+        assert not plugin._xray_ensure_task.done()
+
+        # _unload() must cancel the background ensure task cleanly without hanging.
+        await asyncio.wait_for(plugin._unload(), timeout=1.0)
+        assert plugin._xray_ensure_task is None
+
+    asyncio.run(scenario())
+
+
+def test_connect_retries_xray_download_after_offline_boot_failure(
+    plugin_module, monkeypatch, tmp_path
+):
+    """
+    After an offline boot where _xray_ensure_task already finished with failure
+    and xray-core is still missing, toggle_connection(True) must retry
+    _ensure_xray_binary() outside _connection_lock and connect once recovered.
+    """
+    module = plugin_module
+    plugin = module.Plugin()
+
+    missing_path = tmp_path / "missing-xray-core"
+    module.xray_manager.xray_binary_path = str(missing_path)
+
+    attempts = 0
+
+    async def ensure_side_effect():
+        nonlocal attempts
+        attempts += 1
+        assert not plugin._get_connection_lock().locked()
+        if attempts == 1:
+            return {"success": False, "error": "offline at boot"}
+        # Second attempt succeeds once Wi-Fi is online and writes the binary.
+        missing_path.write_text("#!/bin/sh\n")
+        missing_path.chmod(0o755)
+        return {"success": True, "path": str(missing_path)}
+
+    monkeypatch.setattr(plugin, "_ensure_xray_binary", ensure_side_effect)
+    monkeypatch.setattr(plugin, "_start_import_server", AsyncMock())
+    monkeypatch.setattr(plugin, "_subscription_refresh_loop", AsyncMock())
+    monkeypatch.setattr(module.xray_manager, "generate_config", lambda *a: "/tmp/c.json")
+    monkeypatch.setattr(
+        module.xray_manager,
+        "start",
+        AsyncMock(return_value={"success": True, "processId": 4242}),
+    )
+    monkeypatch.setattr(plugin, "_start_supervisor", lambda *a: None)
+
+    async def scenario():
+        await plugin._main()
+        # Let the initial offline boot task complete and fail.
+        await plugin._xray_ensure_task
+        assert attempts == 1
+        assert not missing_path.exists()
+
+        # User hits Connect after Wi-Fi connects -> retries download & connects!
+        res = await plugin.toggle_connection(True)
+        assert res["success"] is True
+        assert res["status"] == "connected"
+        assert attempts == 2
+        assert missing_path.exists()
+
+        # Clean up background refresh task.
+        await plugin._cancel_task_attr("_refresh_task")
+
+    asyncio.run(scenario())
+
+
+
 

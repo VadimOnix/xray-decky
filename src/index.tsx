@@ -2,10 +2,11 @@ import { definePlugin } from '@decky/api';
 import { handleResume } from './services/api';
 import { ErrorBoundary } from '@decky/ui';
 import { FaNetworkWired } from 'react-icons/fa';
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { ConfiguredLayout } from './components/layouts/ConfiguredLayout';
 import { SetupLayout } from './components/layouts/SetupLayout';
 import { usePluginPanelState } from './hooks/usePluginPanelState';
+import { t } from './utils/i18n';
 
 function Content() {
   const {
@@ -14,6 +15,7 @@ function Content() {
     connection,
     options,
     isLoading,
+    configVersion,
     saveConfig,
     resetConfig,
     toggleConnection,
@@ -27,9 +29,23 @@ function Content() {
   const [saveError, setSaveError] = useState<string | null>(null);
   const [saveSuccess, setSaveSuccess] = useState<string | null>(null);
   const [isSaving, setIsSaving] = useState(false);
+  const saveSuccessTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+
+  useEffect(() => {
+    return () => {
+      if (saveSuccessTimerRef.current !== null) {
+        clearTimeout(saveSuccessTimerRef.current);
+        saveSuccessTimerRef.current = null;
+      }
+    };
+  }, []);
 
   useEffect(() => {
     if (layout === 'setup') {
+      if (saveSuccessTimerRef.current !== null) {
+        clearTimeout(saveSuccessTimerRef.current);
+        saveSuccessTimerRef.current = null;
+      }
       // Intentional one-time form reset when entering the setup layout.
       setSaveError(null);
       setSaveSuccess(null);
@@ -40,15 +56,24 @@ function Content() {
   const handleSave = async () => {
     setSaveError(null);
     setSaveSuccess(null);
+    if (saveSuccessTimerRef.current !== null) {
+      clearTimeout(saveSuccessTimerRef.current);
+      saveSuccessTimerRef.current = null;
+    }
     setIsSaving(true);
     try {
       const result = await saveConfig(vlessUrl);
       if (result.success) {
         setSaveSuccess('Configuration saved');
-        setTimeout(() => setSaveSuccess(null), 3000);
+        saveSuccessTimerRef.current = setTimeout(() => {
+          setSaveSuccess(null);
+          saveSuccessTimerRef.current = null;
+        }, 3000);
       } else {
         setSaveError(result.error || 'Failed to save configuration');
       }
+    } catch {
+      setSaveError(t('common.netErr'));
     } finally {
       setIsSaving(false);
     }
@@ -72,6 +97,7 @@ function Content() {
       ) : (
         <ConfiguredLayout
           configSummary={configSummary}
+          configVersion={configVersion}
           connection={connection}
           options={options}
           onToggleConnection={toggleConnection}

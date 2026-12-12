@@ -23,6 +23,7 @@
       'lock.unlock': 'Unlock',
       'lock.rejected': 'That token was rejected. Check the QR code in the plugin.',
       'lock.expired': 'Session expired or token is invalid. Pair again.',
+      'lock.rateLimited': 'Too many attempts — wait a minute and try again.',
       'st.connected.t': 'Connected',
       'st.connected.s': 'Traffic is routed through the proxy',
       'st.connecting.t': 'Connecting…',
@@ -161,6 +162,7 @@
       'lock.unlock': 'Разблокировать',
       'lock.rejected': 'Токен отклонён. Проверьте QR-код в плагине.',
       'lock.expired': 'Сессия истекла или токен неверен. Выполните сопряжение заново.',
+      'lock.rateLimited': 'Слишком много попыток — подождите минуту и попробуйте снова.',
       'st.connected.t': 'Подключено',
       'st.connected.s': 'Трафик идёт через прокси',
       'st.connecting.t': 'Подключение…',
@@ -288,8 +290,32 @@
     },
   }
 
+  function storageGet(kind, key) {
+    try {
+      return window[kind].getItem(key)
+    } catch {
+      return null
+    }
+  }
+
+  function storageSet(kind, key, value) {
+    try {
+      window[kind].setItem(key, value)
+    } catch {
+      // Ignore restricted/private-browsing storage errors.
+    }
+  }
+
+  function storageRemove(kind, key) {
+    try {
+      window[kind].removeItem(key)
+    } catch {
+      // Ignore restricted/private-browsing storage errors.
+    }
+  }
+
   function detectLang() {
-    var saved = window.localStorage.getItem(LANG_KEY)
+    var saved = storageGet('localStorage', LANG_KEY)
     if (saved === 'en' || saved === 'ru') return saved
     var nav = (window.navigator.language || 'en').toLowerCase()
     return nav.indexOf('ru') === 0 ? 'ru' : 'en'
@@ -353,7 +379,7 @@
 
   function setLang(lang) {
     state.lang = lang
-    window.localStorage.setItem(LANG_KEY, lang)
+    storageSet('localStorage', LANG_KEY, lang)
     applyStaticI18n()
     // Re-render dynamic strings that aren't driven by data-i18n attributes.
     if (state.lastData) render(state.lastData)
@@ -420,6 +446,8 @@
     token: null,
     status: 'unknown',
     busy: false,
+    polling: false,
+    pollGen: 0,
     pollTimer: null,
     toastTimer: null,
     speedHistory: [],
@@ -440,11 +468,7 @@
     var fromSearch = searchParams.get('token')
     var fromUrl = fromHash || fromSearch
     if (fromUrl) {
-      try {
-        sessionStorage.setItem(TOKEN_KEY, fromUrl)
-      } catch {
-        // Ignore restricted storage errors.
-      }
+      storageSet('sessionStorage', TOKEN_KEY, fromUrl)
       // Strip the token from both search and hash before it persists in history.
       searchParams.delete('token')
       hashParams.delete('token')
@@ -454,11 +478,7 @@
       window.history.replaceState(null, '', clean)
       return fromUrl
     }
-    try {
-      return sessionStorage.getItem(TOKEN_KEY)
-    } catch {
-      return null
-    }
+    return storageGet('sessionStorage', TOKEN_KEY)
   }
 
   function showLocked(message) {
@@ -479,25 +499,53 @@
 
   // ----- API -----
 
+  var DEFAULT_TIMEOUT_MS = 10000
+  var SLOW_TIMEOUT_MS = 60000
+
   function api(path, options) {
-    options = options || {}
-    options.headers = Object.assign(
-      { 'X-Admin-Token': state.token || '' },
-      options.headers || {}
-    )
-    if (options.body && !options.headers['Content-Type']) {
-      options.headers['Content-Type'] = 'application/json'
-    }
-    return fetch(path, options).then(function (res) {
-      return res
-        .json()
-        .catch(function () {
-          return {}
-        })
-        .then(function (data) {
-          return { status: res.status, data: data }
-        })
+    var src = options || {}
+    var timeoutMs = typeof src.timeoutMs === 'number' ? src.timeoutMs : DEFAULT_TIMEOUT_MS
+    var fetchOpts = {}
+    Object.keys(src).forEach(function (k) {
+      if (k !== 'timeoutMs') fetchOpts[k] = src[k]
     })
+    fetchOpts.headers = Object.assign(
+      { 'X-Admin-Token': state.token || '' },
+      fetchOpts.headers || {}
+    )
+    if (fetchOpts.body && !fetchOpts.headers['Content-Type']) {
+      fetchOpts.headers['Content-Type'] = 'application/json'
+    }
+
+    var controller =
+      typeof AbortController !== 'undefined' && !fetchOpts.signal
+        ? new AbortController()
+        : null
+    var timerId = null
+    if (controller && timeoutMs > 0) {
+      fetchOpts.signal = controller.signal
+      timerId = setTimeout(function () {
+        controller.abort()
+      }, timeoutMs)
+    }
+
+    return fetch(path, fetchOpts).then(
+      function (res) {
+        if (timerId !== null) clearTimeout(timerId)
+        return res
+          .json()
+          .catch(function () {
+            return {}
+          })
+          .then(function (data) {
+            return { status: res.status, data: data }
+          })
+      },
+      function (err) {
+        if (timerId !== null) clearTimeout(timerId)
+        throw err
+      }
+    )
   }
 
   // ----- rendering -----
@@ -649,6 +697,10 @@
     }
     return api('/api/v1/stats')
       .then(function (res) {
+        if (res.status === 401) {
+          handleUnauthorized(t('lock.expired'))
+          return
+        }
         if (res.status === 200 && res.data.success) {
           renderStats(res.data)
         }
@@ -659,7 +711,7 @@
   }
 
   function formatUptime(seconds) {
-    if (!seconds || seconds < 0) return null
+    if (seconds == null || seconds < 0) return null
     var h = Math.floor(seconds / 3600)
     var m = Math.floor((seconds % 3600) / 60)
     var s = Math.floor(seconds % 60)
@@ -753,13 +805,20 @@
     })
     ordered.forEach(function (profile) {
       var li = document.createElement('li')
-      var row = document.createElement('button')
-      row.type = 'button'
-      row.className = 'server-row' + (profile.id === activeId ? ' active' : '')
-      row.setAttribute(
+      var isActive = profile.id === activeId
+      var row = document.createElement('div')
+      row.className = 'server-row' + (isActive ? ' active' : '')
+
+      var selectBtn = document.createElement('button')
+      selectBtn.type = 'button'
+      selectBtn.className = 'server-select'
+      selectBtn.setAttribute(
         'aria-label',
         t('servers.activate', { name: profile.name || profile.address || 'server' })
       )
+      if (isActive) {
+        selectBtn.setAttribute('aria-current', 'true')
+      }
 
       var chips = document.createElement('span')
       chips.className = 'server-row-chips'
@@ -796,32 +855,13 @@
       main.appendChild(name)
       main.appendChild(addr)
 
-      var del = document.createElement('button')
-      del.type = 'button'
-      del.className = 'server-delete'
-      del.textContent = '✕'
-      del.setAttribute('aria-label', t('servers.remove'))
-      del.addEventListener('click', function (e) {
-        e.stopPropagation()
-        api('/api/v1/profiles/remove', {
-          method: 'POST',
-          body: JSON.stringify({ id: profile.id }),
-        }).then(function (res) {
-          if (res.status === 200 && res.data.success) {
-            toast(t('toast.removed'))
-            fetchProfiles()
-          } else {
-            toast(res.data.error || t('toast.removeFail'), true)
-          }
-        })
-      })
-
-      row.addEventListener('click', function () {
+      selectBtn.addEventListener('click', function () {
         if (profile.id === activeId) return
         withBusy(
           api('/api/v1/profiles/activate', {
             method: 'POST',
             body: JSON.stringify({ id: profile.id }),
+            timeoutMs: SLOW_TIMEOUT_MS,
           })
         ).then(function (res) {
           if (!res) return
@@ -834,9 +874,39 @@
         })
       })
 
-      row.appendChild(chips)
-      row.appendChild(main)
-      row.appendChild(latencyBadge(profile))
+      selectBtn.appendChild(chips)
+      selectBtn.appendChild(main)
+      selectBtn.appendChild(latencyBadge(profile))
+
+      var del = document.createElement('button')
+      del.type = 'button'
+      del.className = 'server-delete'
+      del.textContent = '✕'
+      del.setAttribute('aria-label', t('servers.remove'))
+      del.addEventListener('click', function () {
+        if (state.busy) return
+        del.disabled = true
+        api('/api/v1/profiles/remove', {
+          method: 'POST',
+          body: JSON.stringify({ id: profile.id }),
+        })
+          .then(function (res) {
+            if (res.status === 200 && res.data.success) {
+              toast(t('toast.removed'))
+              fetchProfiles()
+            } else {
+              toast(res.data.error || t('toast.removeFail'), true)
+            }
+          })
+          .catch(function () {
+            toast(t('toast.netErr'), true)
+          })
+          .then(function () {
+            del.disabled = false
+          })
+      })
+
+      row.appendChild(selectBtn)
       row.appendChild(del)
       li.appendChild(row)
       els.serverList.appendChild(li)
@@ -884,6 +954,10 @@
   function fetchProfiles() {
     return api('/api/v1/profiles')
       .then(function (res) {
+        if (res.status === 401) {
+          handleUnauthorized(t('lock.expired'))
+          return
+        }
         if (res.status === 200 && res.data.success) {
           state.lastProfiles = {
             activeId: res.data.activeId,
@@ -935,7 +1009,7 @@
   els.checkUpdatesBtn.addEventListener('click', function () {
     els.checkUpdatesBtn.disabled = true
     els.checkUpdatesBtn.textContent = t('updates.checking')
-    api('/api/v1/updates')
+    api('/api/v1/updates', { timeoutMs: SLOW_TIMEOUT_MS })
       .then(function (res) {
         if (res.status === 200 && res.data.success) {
           state.lastUpdates = res.data.components || []
@@ -1089,7 +1163,7 @@
   els.refreshSubBtn.addEventListener('click', function () {
     els.refreshSubBtn.disabled = true
     els.refreshSubBtn.textContent = t('sub.refreshing')
-    api('/api/v1/subscription/refresh', { method: 'POST' })
+    api('/api/v1/subscription/refresh', { method: 'POST', timeoutMs: SLOW_TIMEOUT_MS })
       .then(function (res) {
         if (res.status === 200 && res.data.success) {
           toast(t('toast.subRefreshed'))
@@ -1110,7 +1184,7 @@
   els.pingBtn.addEventListener('click', function () {
     els.pingBtn.disabled = true
     els.pingBtn.textContent = t('servers.pinging')
-    api('/api/v1/profiles/ping', { method: 'POST' })
+    api('/api/v1/profiles/ping', { method: 'POST', timeoutMs: SLOW_TIMEOUT_MS })
       .then(function (res) {
         if (res.status === 200 && res.data.success) {
           toast(t('toast.latency'))
@@ -1140,12 +1214,22 @@
 
   // ----- polling -----
 
+  function handleUnauthorized(message) {
+    stopPolling()
+    state.token = null
+    storageRemove('sessionStorage', TOKEN_KEY)
+    showLocked(message)
+  }
+
   function poll() {
     return api('/api/v1/status').then(function (res) {
       if (res.status === 401) {
+        handleUnauthorized(t('lock.expired'))
+        return
+      }
+      if (res.status === 429) {
         stopPolling()
-        sessionStorage.removeItem(TOKEN_KEY)
-        showLocked(t('lock.expired'))
+        showLocked((res.data && res.data.error) || t('lock.rateLimited'))
         return
       }
       if (res.status === 200 && res.data.success) {
@@ -1158,19 +1242,27 @@
 
   function startPolling() {
     stopPolling()
+    if (!state.token || document.hidden) return
+    state.polling = true
+    var gen = state.pollGen
     var tick = function () {
+      if (!state.polling || state.pollGen !== gen || document.hidden) return
       poll()
         .catch(function () {
           /* transient network error: keep polling */
         })
         .then(function () {
-          state.pollTimer = setTimeout(tick, POLL_INTERVAL_MS)
+          if (state.polling && state.pollGen === gen && !document.hidden) {
+            state.pollTimer = setTimeout(tick, POLL_INTERVAL_MS)
+          }
         })
     }
     tick()
   }
 
   function stopPolling() {
+    state.polling = false
+    state.pollGen++
     clearTimeout(state.pollTimer)
     state.pollTimer = null
   }
@@ -1199,6 +1291,7 @@
       api('/api/v1/connection', {
         method: 'POST',
         body: JSON.stringify({ enable: enable }),
+        timeoutMs: SLOW_TIMEOUT_MS,
       })
     ).then(function (res) {
       if (!res) return
@@ -1257,7 +1350,11 @@
       return
     }
     els.importBtn.disabled = true
-    api('/api/v1/import', { method: 'POST', body: JSON.stringify({ link: link }) })
+    api('/api/v1/import', {
+      method: 'POST',
+      body: JSON.stringify({ link: link }),
+      timeoutMs: SLOW_TIMEOUT_MS,
+    })
       .then(function (res) {
         if (res.status === 200 && res.data.success) {
           els.importMsg.textContent = t('import.saved')
@@ -1285,19 +1382,41 @@
     e.preventDefault()
     var token = (els.tokenInput.value || '').trim()
     if (!token) return
+    var submitBtn = els.tokenForm.querySelector('button[type="submit"]')
+    if (submitBtn) submitBtn.disabled = true
     state.token = token
-    api('/api/v1/status').then(function (res) {
-      if (res.status === 200 && res.data.success) {
-        sessionStorage.setItem(TOKEN_KEY, token)
-        els.tokenInput.value = ''
-        showPanel()
-        startPolling()
-        fetchProfiles()
-      } else {
+    api('/api/v1/status')
+      .then(function (res) {
+        if (res.status === 200 && res.data.success) {
+          storageSet('sessionStorage', TOKEN_KEY, token)
+          els.tokenInput.value = ''
+          showPanel()
+          startPolling()
+          fetchProfiles()
+        } else if (res.status === 429) {
+          state.token = null
+          showLocked((res.data && res.data.error) || t('lock.rateLimited'))
+        } else {
+          state.token = null
+          showLocked(t('lock.rejected'))
+        }
+      })
+      .catch(function () {
         state.token = null
-        showLocked(t('lock.rejected'))
-      }
-    })
+        showLocked(t('toast.netErr'))
+      })
+      .then(function () {
+        if (submitBtn) submitBtn.disabled = false
+      })
+  })
+
+  // Pause background polling while the browser tab/phone screen is hidden.
+  document.addEventListener('visibilitychange', function () {
+    if (document.hidden) {
+      stopPolling()
+    } else if (state.token && els.locked.hidden) {
+      startPolling()
+    }
   })
 
   // Language toggle: flip EN ↔ RU, persist, re-render.

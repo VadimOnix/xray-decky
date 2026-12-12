@@ -309,10 +309,20 @@ class ProfileStore:
 
     def set_latency(self, profile_id: str, latency_ms: Optional[int]) -> None:
         """Record a latency measurement (None = unreachable)."""
+        self.set_latencies({profile_id: latency_ms})
+
+    def set_latencies(self, results: Dict[str, Optional[int]]) -> None:
+        """Record latency measurements for many profiles in a single disk commit."""
+        if not results:
+            return
         data = self._load()
+        now = int(time.time())
+        changed = False
         for item in data["items"]:
-            if item.get("id") == profile_id:
-                item["latencyMs"] = latency_ms
-                item["latencyTestedAt"] = int(time.time())
-                break
-        self._save(data)
+            pid = item.get("id")
+            if pid in results:
+                item["latencyMs"] = results[pid]
+                item["latencyTestedAt"] = now
+                changed = True
+        if changed:
+            self._save(data)

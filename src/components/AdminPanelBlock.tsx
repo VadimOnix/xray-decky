@@ -1,13 +1,20 @@
-import { FC, useCallback, useEffect, useState } from 'react';
+import { FC, useCallback, useEffect, useRef, useState } from 'react';
 import { Field, Focusable, Toggle } from '@decky/ui';
 import { QRCodeSVG } from 'qrcode.react';
-import { AdminPanelUrlResponse, getAdminPanelUrl, setLanAccess } from '../services/api';
+import { getAdminPanelUrl, setLanAccess } from '../services/api';
 import { HelpPopover } from './ui/HelpPopover';
 import type { HelpTopic } from '../types/ui';
 import { t } from '../utils/i18n';
 
 interface AdminPanelBlockProps {
   helpTopic?: HelpTopic;
+}
+
+interface ValidAdminPanelUrl {
+  baseUrl: string;
+  path: string;
+  token: string;
+  allowLan?: boolean;
 }
 
 const headerRowStyle = {
@@ -26,16 +33,41 @@ const headerLabelStyle = {
 const leftDescriptionStyle = { display: 'block', textAlign: 'left' } as const;
 
 export const AdminPanelBlock: FC<AdminPanelBlockProps> = ({ helpTopic }) => {
-  const [urlInfo, setUrlInfo] = useState<AdminPanelUrlResponse | null>(null);
+  const [urlInfo, setUrlInfo] = useState<ValidAdminPanelUrl | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [lanBusy, setLanBusy] = useState(false);
+  const isMountedRef = useRef(true);
+
+  useEffect(() => {
+    isMountedRef.current = true;
+    return () => {
+      isMountedRef.current = false;
+    };
+  }, []);
 
   const fetchUrl = useCallback(async () => {
     try {
       const res = await getAdminPanelUrl();
-      setUrlInfo(res);
+      if (!isMountedRef.current) return;
+      if (
+        res.success === false ||
+        typeof res.baseUrl !== 'string' ||
+        typeof res.path !== 'string' ||
+        typeof res.token !== 'string'
+      ) {
+        setError(res.error || t('admin.lanFail'));
+        setUrlInfo(null);
+        return;
+      }
+      setUrlInfo({
+        baseUrl: res.baseUrl,
+        path: res.path,
+        token: res.token,
+        allowLan: res.allowLan,
+      });
       setError(null);
     } catch (err: unknown) {
+      if (!isMountedRef.current) return;
       const errMsg = err instanceof Error ? err.message : String(err);
       setError(errMsg);
       setUrlInfo(null);
@@ -43,16 +75,7 @@ export const AdminPanelBlock: FC<AdminPanelBlockProps> = ({ helpTopic }) => {
   }, []);
 
   useEffect(() => {
-    let cancelled = false;
-
-    const load = async () => {
-      if (!cancelled) await fetchUrl();
-    };
-    load();
-
-    return () => {
-      cancelled = true;
-    };
+    void fetchUrl();
   }, [fetchUrl]);
 
   const handleLanToggle = async (enabled: boolean) => {
@@ -60,15 +83,19 @@ export const AdminPanelBlock: FC<AdminPanelBlockProps> = ({ helpTopic }) => {
     setError(null);
     try {
       const res = await setLanAccess(enabled);
+      if (!isMountedRef.current) return;
       if (!res.success) {
         setError(res.error || t('admin.lanFail'));
       }
       // The URL/QR flips between the LAN IP and 127.0.0.1 — refresh it.
       await fetchUrl();
     } catch (err: unknown) {
+      if (!isMountedRef.current) return;
       setError(err instanceof Error ? err.message : t('admin.lanFail'));
     } finally {
-      setLanBusy(false);
+      if (isMountedRef.current) {
+        setLanBusy(false);
+      }
     }
   };
 
@@ -137,7 +164,7 @@ export const AdminPanelBlock: FC<AdminPanelBlockProps> = ({ helpTopic }) => {
             marginBottom: '12px',
           }}
         >
-          <QRCodeSVG value={adminUrl} size={180} level="M" />
+          <QRCodeSVG value={adminUrl} size={180} level="M" marginSize={4} />
         </div>
       )}
 

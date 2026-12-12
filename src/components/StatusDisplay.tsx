@@ -1,5 +1,5 @@
 import { FC, useEffect, useState } from 'react';
-import { Field } from '@decky/ui';
+import { Field, useQuickAccessVisible } from '@decky/ui';
 import { getTrafficStats, type ConnectionStatus } from '../services/api';
 import { t } from '../utils/i18n';
 
@@ -28,6 +28,7 @@ interface Speeds {
   down: number;
   up: number;
   total: number;
+  sessionKey: number | null;
 }
 
 export const StatusDisplay: FC<StatusDisplayProps> = ({
@@ -37,16 +38,19 @@ export const StatusDisplay: FC<StatusDisplayProps> = ({
   connectedAt,
 }) => {
   const leftDescriptionStyle = { display: 'block', textAlign: 'left' } as const;
+  const isVisible = useQuickAccessVisible();
   const [speeds, setSpeeds] = useState<Speeds | null>(null);
+  const sessionKey = connectedAt ?? null;
 
   useEffect(() => {
-    if (status !== 'connected') {
-      // eslint-disable-next-line react-hooks/set-state-in-effect -- clear stale speeds when leaving the connected state
-      setSpeeds(null);
+    // Pause traffic polling whenever QAM is closed (gameplay) or not connected.
+    if (!isVisible || status !== 'connected') {
       return;
     }
     let cancelled = false;
-    const poll = async () => {
+    let timer: ReturnType<typeof setTimeout> | undefined;
+
+    const tick = async () => {
       try {
         const result = await getTrafficStats();
         if (cancelled) return;
@@ -55,19 +59,27 @@ export const StatusDisplay: FC<StatusDisplayProps> = ({
             down: result.downlinkSpeed,
             up: result.uplinkSpeed,
             total: result.uplink + result.downlink,
+            sessionKey,
           });
         }
       } catch {
         /* transient */
+      } finally {
+        if (!cancelled) {
+          timer = setTimeout(() => void tick(), STATS_POLL_MS);
+        }
       }
     };
-    void poll();
-    const interval = setInterval(() => void poll(), STATS_POLL_MS);
+
+    void tick();
     return () => {
       cancelled = true;
-      clearInterval(interval);
+      if (timer !== undefined) clearTimeout(timer);
     };
-  }, [status]);
+  }, [isVisible, status, sessionKey]);
+
+  const visibleSpeeds =
+    status === 'connected' && speeds && speeds.sessionKey === sessionKey ? speeds : null;
 
   const getStatusColor = (): string => {
     switch (status) {
@@ -100,7 +112,7 @@ export const StatusDisplay: FC<StatusDisplayProps> = ({
   };
 
   const formatUptime = (seconds?: number | null): string => {
-    if (!seconds) return '';
+    if (seconds == null || seconds < 0) return '';
 
     const hours = Math.floor(seconds / 3600);
     const minutes = Math.floor((seconds % 3600) / 60);
@@ -163,18 +175,18 @@ export const StatusDisplay: FC<StatusDisplayProps> = ({
           }
         />
       )}
-      {status === 'connected' && speeds && (
+      {visibleSpeeds && (
         <Field
           label={t('status.speed')}
           bottomSeparator="none"
           description={
             <span style={{ ...leftDescriptionStyle, fontVariant: 'tabular-nums' }}>
-              <span style={{ color: '#a1cd44' }}>▼ {formatBytes(speeds.down, true)}</span>
+              <span style={{ color: '#a1cd44' }}>▼ {formatBytes(visibleSpeeds.down, true)}</span>
               {'   '}
-              <span style={{ color: '#66c0f4' }}>▲ {formatBytes(speeds.up, true)}</span>
+              <span style={{ color: '#66c0f4' }}>▲ {formatBytes(visibleSpeeds.up, true)}</span>
               {'   '}
               <span style={{ color: '#8f98a0' }}>
-                {formatBytes(speeds.total, false)} {t('status.total')}
+                {formatBytes(visibleSpeeds.total, false)} {t('status.total')}
               </span>
             </span>
           }
