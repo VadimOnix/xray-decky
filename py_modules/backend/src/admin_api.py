@@ -6,8 +6,8 @@ server app, so the panel shares the HTTPS port and self-signed cert.
 
 Security model (DeckyClash-style): a random per-install token is generated
 on first start and stored in settings. Every /api/v1/* request must present
-it via the X-Admin-Token header or a ?token= query parameter. The QAM shows
-the panel URL with the token embedded as a QR code.
+it via the X-Admin-Token header. The QAM shows the panel URL with the token
+embedded as a #token= fragment in a QR code.
 """
 
 import json
@@ -17,6 +17,8 @@ from pathlib import Path
 from typing import Any, Awaitable, Callable, Dict, List, Optional
 
 from aiohttp import web
+
+from .profile_store import MAX_SUBSCRIPTION_NAME_LEN
 
 
 Handler = Callable[..., Awaitable[Dict[str, Any]]]
@@ -34,6 +36,93 @@ _AUTH_BLOCK_SECONDS = 60.0
 # source addresses grows these dicts without bound. Well above the number of
 # devices on any real home network.
 _MAX_TRACKED_CLIENTS = 1024
+
+SECURITY_CSP = (
+    "default-src 'none'; "
+    "script-src 'self'; "
+    "style-src 'self'; "
+    "img-src 'self'; "
+    "connect-src 'self'; "
+    "manifest-src 'self'; "
+    "base-uri 'none'; "
+    "form-action 'self'; "
+    "frame-ancestors 'none'"
+)
+
+
+def _apply_security_headers(
+    request: web.Request, response: web.StreamResponse
+) -> None:
+    """Attach standard security headers to every embedded-server response."""
+    response.headers["Content-Security-Policy"] = SECURITY_CSP
+    response.headers["X-Frame-Options"] = "DENY"
+    response.headers["X-Content-Type-Options"] = "nosniff"
+    response.headers["Referrer-Policy"] = "no-referrer"
+    path = request.path
+    if path.startswith("/api/v1/") or path.rstrip("/") in ("/import", "/admin"):
+        response.headers["Cache-Control"] = "no-store"
+
+
+@web.middleware
+async def security_headers_middleware(
+    request: web.Request, handler
+) -> web.StreamResponse:
+    """Apply CSP, clickjacking, MIME-sniff, referrer, and cache headers."""
+    try:
+        response = await handler(request)
+    except web.HTTPException as ex:
+        _apply_security_headers(request, ex)
+        raise
+    _apply_security_headers(request, response)
+    return response
+
+
+def check_pre_auth_request(
+    request: web.Request,
+    *,
+    require_json: bool = False,
+    allow_empty_body: bool = False,
+) -> Optional[web.Response]:
+    """
+    Validate browser fetch metadata and Content-Type BEFORE token/rate-limit checks.
+
+    Rejecting cross-site and non-JSON probes before token verification ensures
+    malicious websites visited by the user's phone cannot burn the shared IP
+    rate-limit budget via no-cors <form> POSTs or <img> GETs.
+    """
+    sec_fetch_site = request.headers.get("Sec-Fetch-Site")
+    if sec_fetch_site is not None and sec_fetch_site.strip().lower() not in (
+        "same-origin",
+        "none",
+    ):
+        return web.json_response(
+            {"success": False, "error": "Cross-site requests are not allowed"},
+            status=403,
+        )
+
+    raw_ct = request.headers.get("Content-Type", "").strip()
+    if require_json:
+        if not raw_ct or request.content_type.lower() != "application/json":
+            return web.json_response(
+                {"success": False, "error": "Content-Type must be application/json"},
+                status=415,
+            )
+    elif allow_empty_body:
+        ct = request.content_type.lower() if raw_ct else ""
+        if ct == "application/json":
+            return None
+        # Allow body-less POSTs (browsers omit Content-Type; aiohttp's client
+        # sends application/octet-stream with Content-Length: 0). Reject all
+        # CORS-safelisted form/text types even when empty, and any non-empty
+        # non-JSON payload.
+        if not request.can_read_body and ct in ("", "application/octet-stream"):
+            return None
+        return web.json_response(
+            {"success": False, "error": "Content-Type must be application/json"},
+            status=415,
+        )
+
+    return None
 
 
 class RateLimiter:
@@ -112,7 +201,9 @@ class RateLimiter:
         overflow = len(self._failures) - self._max_clients
         if overflow <= 0:
             return
-        evictable = [k for k in self._failures if self._blocked_until.get(k, 0.0) <= now]
+        evictable = [
+            k for k in self._failures if self._blocked_until.get(k, 0.0) <= now
+        ]
         evictable.sort(key=lambda k: (len(self._failures[k]), self._failures[k][-1]))
         for key in evictable[:overflow]:
             self._drop(key)
@@ -127,6 +218,7 @@ class RateLimiter:
         if until is None:
             return 0
         return max(0, int(until - self._clock()) + 1)
+
 
 # Profile fields safe to show in the panel (never credentials).
 _SUMMARY_FIELDS = (
@@ -146,15 +238,52 @@ _SUMMARY_FIELDS = (
 )
 
 
+def _load_admin_config(settings) -> Dict[str, Any]:
+    admin_config = settings.getSetting("adminPanel", {})
+    return admin_config if isinstance(admin_config, dict) else {}
+
+
 def ensure_admin_token(settings) -> str:
     """Return the per-install admin token, generating it on first use."""
-    admin_config = settings.getSetting("adminPanel", {})
+    admin_config = _load_admin_config(settings)
     token = admin_config.get("token")
-    if not token or not isinstance(token, str):
+    import_token = admin_config.get("importToken")
+    if not token or not isinstance(token, str) or token == import_token:
         token = secrets.token_urlsafe(16)
+        while token == import_token:
+            token = secrets.token_urlsafe(16)
         admin_config["token"] = token
         settings.setSetting("adminPanel", admin_config)
         settings.commit()
+    return token
+
+
+def ensure_import_token(settings) -> str:
+    """Return the dedicated QR-import token, generating it on first use."""
+    admin_config = _load_admin_config(settings)
+    token = admin_config.get("importToken")
+    admin_token = admin_config.get("token")
+    if not token or not isinstance(token, str) or token == admin_token:
+        token = secrets.token_urlsafe(16)
+        while token == admin_token:
+            token = secrets.token_urlsafe(16)
+        admin_config["importToken"] = token
+        settings.setSetting("adminPanel", admin_config)
+        settings.commit()
+    return token
+
+
+def rotate_import_token(settings) -> str:
+    """Replace the QR-import token with a fresh value and persist it."""
+    admin_config = _load_admin_config(settings)
+    previous = admin_config.get("importToken")
+    admin_token = admin_config.get("token")
+    token = secrets.token_urlsafe(16)
+    while token in (previous, admin_token):
+        token = secrets.token_urlsafe(16)
+    admin_config["importToken"] = token
+    settings.setSetting("adminPanel", admin_config)
+    settings.commit()
     return token
 
 
@@ -174,9 +303,7 @@ def lan_access_enabled(settings) -> bool:
 
 def save_lan_access(settings, enabled: bool) -> None:
     """Persist the LAN-access preference (see lan_access_enabled)."""
-    admin_config = settings.getSetting("adminPanel", {})
-    if not isinstance(admin_config, dict):
-        admin_config = {}
+    admin_config = _load_admin_config(settings)
     admin_config["allowLan"] = bool(enabled)
     settings.setSetting("adminPanel", admin_config)
     settings.commit()
@@ -220,6 +347,9 @@ def register_admin_routes(
         rate_limiter: Failed-auth limiter; a fresh per-install one is created
             when omitted (state is per app, never shared across installs).
     """
+    if security_headers_middleware not in app.middlewares:
+        app.middlewares.append(security_headers_middleware)
+
     limiter = rate_limiter if rate_limiter is not None else RateLimiter()
 
     def _client_key(request: web.Request) -> str:
@@ -231,12 +361,23 @@ def register_admin_routes(
             status=401,
         )
 
-    def _guard(request: web.Request) -> Optional[web.Response]:
+    def _guard(
+        request: web.Request,
+        *,
+        require_json: bool = False,
+        allow_empty_body: bool = False,
+    ) -> Optional[web.Response]:
         """Authorize a request; None means allowed, otherwise the error to send.
 
-        Returns 429 while the client is locked out, 401 on a bad/missing token
-        (and records the failure), None on success (and clears the counter).
+        Runs pre-auth Sec-Fetch-Site (403) and Content-Type (415) checks before
+        rate-limiting/auth so cross-site probes cannot lock out the user's IP.
         """
+        pre_auth_err = check_pre_auth_request(
+            request, require_json=require_json, allow_empty_body=allow_empty_body
+        )
+        if pre_auth_err is not None:
+            return pre_auth_err
+
         key = _client_key(request)
         if limiter.is_blocked(key):
             return web.json_response(
@@ -244,9 +385,7 @@ def register_admin_routes(
                 status=429,
                 headers={"Retry-After": str(limiter.retry_after(key))},
             )
-        presented = request.headers.get("X-Admin-Token") or request.query.get(
-            "token", ""
-        )
+        presented = request.headers.get("X-Admin-Token", "")
         if presented and secrets.compare_digest(presented, token):
             limiter.record_success(key)
             return None
@@ -291,13 +430,13 @@ def register_admin_routes(
         )
 
     async def api_connection(request: web.Request) -> web.Response:
-        denied = _guard(request)
+        denied = _guard(request, require_json=True)
         if denied is not None:
             return denied
         body = await _body_json(request)
         if body is None or not isinstance(body.get("enable"), bool):
             return web.json_response(
-                {"success": False, "error": "Expected JSON body {\"enable\": bool}"},
+                {"success": False, "error": 'Expected JSON body {"enable": bool}'},
                 status=400,
             )
         result = await handlers["toggle_connection"](body["enable"])
@@ -305,13 +444,13 @@ def register_admin_routes(
         return web.json_response(result, status=status)
 
     async def api_tun(request: web.Request) -> web.Response:
-        denied = _guard(request)
+        denied = _guard(request, require_json=True)
         if denied is not None:
             return denied
         body = await _body_json(request)
         if body is None or not isinstance(body.get("enabled"), bool):
             return web.json_response(
-                {"success": False, "error": "Expected JSON body {\"enabled\": bool}"},
+                {"success": False, "error": 'Expected JSON body {"enabled": bool}'},
                 status=400,
             )
         result = await handlers["toggle_tun_mode"](body["enabled"])
@@ -319,13 +458,13 @@ def register_admin_routes(
         return web.json_response(result, status=status)
 
     async def api_killswitch(request: web.Request) -> web.Response:
-        denied = _guard(request)
+        denied = _guard(request, require_json=True)
         if denied is not None:
             return denied
         body = await _body_json(request)
         if body is None or not isinstance(body.get("enabled"), bool):
             return web.json_response(
-                {"success": False, "error": "Expected JSON body {\"enabled\": bool}"},
+                {"success": False, "error": 'Expected JSON body {"enabled": bool}'},
                 status=400,
             )
         result = await handlers["toggle_kill_switch"](body["enabled"])
@@ -333,7 +472,7 @@ def register_admin_routes(
         return web.json_response(result, status=status)
 
     async def api_killswitch_deactivate(request: web.Request) -> web.Response:
-        denied = _guard(request)
+        denied = _guard(request, allow_empty_body=True)
         if denied is not None:
             return denied
         result = await handlers["deactivate_kill_switch"]()
@@ -360,14 +499,14 @@ def register_admin_routes(
     async def _profile_id_action(
         request: web.Request, handler_name: str
     ) -> web.Response:
-        denied = _guard(request)
+        denied = _guard(request, require_json=True)
         if denied is not None:
             return denied
         body = await _body_json(request)
         profile_id = (body or {}).get("id")
         if not profile_id or not isinstance(profile_id, str):
             return web.json_response(
-                {"success": False, "error": "Expected JSON body {\"id\": str}"},
+                {"success": False, "error": 'Expected JSON body {"id": str}'},
                 status=400,
             )
         result = await handlers[handler_name](profile_id)
@@ -381,7 +520,7 @@ def register_admin_routes(
         return await _profile_id_action(request, "remove_profile")
 
     async def api_profiles_ping(request: web.Request) -> web.Response:
-        denied = _guard(request)
+        denied = _guard(request, allow_empty_body=True)
         if denied is not None:
             return denied
         result = await handlers["test_profiles_latency"]()
@@ -389,7 +528,7 @@ def register_admin_routes(
         return web.json_response(result, status=status)
 
     async def api_subscription_refresh(request: web.Request) -> web.Response:
-        denied = _guard(request)
+        denied = _guard(request, allow_empty_body=True)
         if denied is not None:
             return denied
         result = await handlers["refresh_subscription"]()
@@ -397,29 +536,41 @@ def register_admin_routes(
         return web.json_response(result, status=status)
 
     async def api_subscription_rename(request: web.Request) -> web.Response:
-        denied = _guard(request)
+        denied = _guard(request, require_json=True)
         if denied is not None:
             return denied
         body = await _body_json(request)
         name = (body or {}).get("name")
         if not isinstance(name, str) or not name.strip():
             return web.json_response(
-                {"success": False, "error": "Expected JSON body {\"name\": str}"},
+                {"success": False, "error": 'Expected JSON body {"name": str}'},
                 status=400,
             )
-        result = await handlers["rename_subscription"](name.strip())
+        cleaned = name.strip()
+        if len(cleaned) > MAX_SUBSCRIPTION_NAME_LEN:
+            return web.json_response(
+                {
+                    "success": False,
+                    "error": (
+                        "Subscription name must be at most "
+                        f"{MAX_SUBSCRIPTION_NAME_LEN} characters"
+                    ),
+                },
+                status=400,
+            )
+        result = await handlers["rename_subscription"](cleaned)
         status = 200 if result.get("success", False) else 400
         return web.json_response(result, status=status)
 
     async def api_subscription_interval(request: web.Request) -> web.Response:
-        denied = _guard(request)
+        denied = _guard(request, require_json=True)
         if denied is not None:
             return denied
         body = await _body_json(request)
         hours = (body or {}).get("hours")
         if not isinstance(hours, int) or isinstance(hours, bool) or hours < 0:
             return web.json_response(
-                {"success": False, "error": "Expected JSON body {\"hours\": int>=0}"},
+                {"success": False, "error": 'Expected JSON body {"hours": int>=0}'},
                 status=400,
             )
         result = await handlers["set_subscription_refresh_interval"](hours)
@@ -454,14 +605,14 @@ def register_admin_routes(
         return web.json_response(result, status=status)
 
     async def api_import(request: web.Request) -> web.Response:
-        denied = _guard(request)
+        denied = _guard(request, require_json=True)
         if denied is not None:
             return denied
         body = await _body_json(request)
         link = (body or {}).get("link")
         if not link or not isinstance(link, str) or not link.strip():
             return web.json_response(
-                {"success": False, "error": "Expected JSON body {\"link\": str}"},
+                {"success": False, "error": 'Expected JSON body {"link": str}'},
                 status=400,
             )
         result = await handlers["import_config"](link.strip())

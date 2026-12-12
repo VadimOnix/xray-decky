@@ -224,3 +224,28 @@ def test_corrupt_profiles_key_rebuilt():
     settings = _FakeSettings({PROFILES_KEY: "garbage"})
     store = ProfileStore(settings)
     assert store.list_profiles() == []
+
+
+def test_add_raises_at_max_profiles():
+    import pytest
+    from backend.src.profile_store import MAX_PROFILES
+
+    settings = _FakeSettings()
+    store = ProfileStore(settings)
+    for i in range(MAX_PROFILES):
+        store.add(_profile(f"n{i}.example.com"), make_active=False)
+
+    with pytest.raises(ValueError, match="limit"):
+        store.add(_profile("overflow.example.com"))
+    assert len(store.list_profiles()) == MAX_PROFILES
+
+
+def test_rename_subscription_clamps_to_max_len():
+    from backend.src.profile_store import MAX_SUBSCRIPTION_NAME_LEN
+
+    settings = _FakeSettings()
+    store = ProfileStore(settings)
+    store.set_subscription("https://sub.example.com/link", 1)
+    assert store.rename_subscription("A" * (MAX_SUBSCRIPTION_NAME_LEN + 50)) is True
+    assert len(store.get_subscription()["name"]) == MAX_SUBSCRIPTION_NAME_LEN
+

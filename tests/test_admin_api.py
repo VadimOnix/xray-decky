@@ -11,8 +11,10 @@ from backend.src.admin_api import (
     admin_bind_host,
     config_summary,
     ensure_admin_token,
+    ensure_import_token,
     lan_access_enabled,
     register_admin_routes,
+    rotate_import_token,
     save_lan_access,
 )
 
@@ -257,7 +259,7 @@ def test_status_requires_token():
     _run(scenario())
 
 
-def test_status_accepts_query_token_and_reports_prefs():
+def test_status_rejects_query_token_and_reports_prefs_via_header():
     settings = _FakeSettings(
         {
             "tunMode": {"enabled": True, "hasPrivileges": False},
@@ -268,7 +270,13 @@ def test_status_accepts_query_token_and_reports_prefs():
     async def scenario():
         client = await _client(settings=settings)
         try:
-            resp = await client.get("/api/v1/status", params={"token": TOKEN})
+            # Query-string ?token= is no longer accepted on /api/v1/*.
+            resp_qs = await client.get("/api/v1/status", params={"token": TOKEN})
+            assert resp_qs.status == 401
+
+            resp = await client.get(
+                "/api/v1/status", headers={"X-Admin-Token": TOKEN}
+            )
             assert resp.status == 200
             data = await resp.json()
             assert data["tun"] == {"enabled": True, "hasPrivileges": False}
@@ -303,7 +311,10 @@ def test_connection_toggle_calls_handler():
             resp = await client.post(
                 "/api/v1/connection",
                 data=b"not json",
-                headers={"X-Admin-Token": TOKEN},
+                headers={
+                    "Content-Type": "application/json",
+                    "X-Admin-Token": TOKEN,
+                },
             )
             assert resp.status == 400
         finally:
@@ -729,3 +740,153 @@ def test_admin_page_served_without_token(tmp_path: Path):
             await client.close()
 
     _run(scenario())
+
+
+def test_ensure_and_rotate_import_token_distinct_and_malformed_safe():
+    settings = _FakeSettings({"adminPanel": "corrupt"})
+    admin_tok = ensure_admin_token(settings)
+    imp_tok = ensure_import_token(settings)
+    assert imp_tok and len(imp_tok) >= 16
+    assert imp_tok != admin_tok
+    # Idempotent on repeated calls.
+    assert ensure_import_token(settings) == imp_tok
+
+    rotated = rotate_import_token(settings)
+    assert rotated != imp_tok
+    assert rotated != admin_tok
+    assert ensure_import_token(settings) == rotated
+    # Admin token stayed untouched.
+    assert ensure_admin_token(settings) == admin_tok
+
+
+def test_pre_auth_csrf_and_non_json_do_not_burn_rate_limit():
+    rl = RateLimiter(max_failures=2, window=60, block=60)
+
+    async def scenario():
+        client = await _client(rate_limiter=rl)
+        try:
+            # Cross-site GET and POST return 403 without penalizing the IP.
+            for _ in range(5):
+                r_get = await client.get(
+                    "/api/v1/status",
+                    headers={"Sec-Fetch-Site": "cross-site"},
+                )
+                assert r_get.status == 403
+                r_post = await client.post(
+                    "/api/v1/connection",
+                    json={"enable": True},
+                    headers={"Sec-Fetch-Site": "cross-site"},
+                )
+                assert r_post.status == 403
+
+            # Non-JSON POST returns 415 without penalizing the IP.
+            for _ in range(5):
+                r_form = await client.post(
+                    "/api/v1/connection", data={"enable": "true"}
+                )
+                assert r_form.status == 415
+
+            # Valid client is still allowed immediately.
+            ok = await client.get(
+                "/api/v1/status", headers={"X-Admin-Token": TOKEN}
+            )
+            assert ok.status == 200
+        finally:
+            await client.close()
+
+    _run(scenario())
+
+
+def test_bodyless_posts_allow_empty_content_type_and_reject_form():
+    handlers, _ = _make_handlers()
+
+    async def scenario():
+        client = await _client(handlers=handlers)
+        try:
+            for path in (
+                "/api/v1/killswitch/deactivate",
+                "/api/v1/profiles/ping",
+                "/api/v1/subscription/refresh",
+            ):
+                # No body and no Content-Type -> allowed.
+                ok = await client.post(path, headers={"X-Admin-Token": TOKEN})
+                assert ok.status == 200, path
+
+                # Explicit form Content-Type -> 415 (both with body and empty).
+                bad = await client.post(
+                    path,
+                    data={"x": "1"},
+                    headers={"X-Admin-Token": TOKEN},
+                )
+                assert bad.status == 415, path
+                bad_empty = await client.post(
+                    path,
+                    headers={
+                        "Content-Type": "application/x-www-form-urlencoded",
+                        "X-Admin-Token": TOKEN,
+                    },
+                )
+                assert bad_empty.status == 415, path
+        finally:
+            await client.close()
+
+    _run(scenario())
+
+
+def test_subscription_rename_rejects_over_128_chars():
+    handlers, calls = _make_handlers()
+
+    async def scenario():
+        client = await _client(handlers=handlers)
+        try:
+            too_long = await client.post(
+                "/api/v1/subscription/rename",
+                json={"name": "X" * 129},
+                headers={"X-Admin-Token": TOKEN},
+            )
+            assert too_long.status == 400
+            assert calls == []
+
+            exact = await client.post(
+                "/api/v1/subscription/rename",
+                json={"name": "X" * 128},
+                headers={"X-Admin-Token": TOKEN},
+            )
+            assert exact.status == 200
+            assert ("rename_subscription", ("X" * 128,)) in calls
+        finally:
+            await client.close()
+
+    _run(scenario())
+
+
+def test_admin_security_headers_and_cache_control(tmp_path: Path):
+    (tmp_path / "admin.html").write_text("<html>admin</html>")
+
+    async def scenario():
+        client = await _client(static_dir=tmp_path)
+        try:
+            for path, headers in (
+                ("/admin", {}),
+                ("/api/v1/status", {"X-Admin-Token": TOKEN}),
+                ("/api/v1/status", {}),  # 401
+            ):
+                resp = await client.get(path, headers=headers)
+                csp = resp.headers.get("Content-Security-Policy", "")
+                assert "frame-ancestors 'none'" in csp
+                assert "script-src 'self'" in csp
+                assert resp.headers.get("X-Frame-Options") == "DENY"
+                assert resp.headers.get("X-Content-Type-Options") == "nosniff"
+                assert resp.headers.get("Referrer-Policy") == "no-referrer"
+                assert resp.headers.get("Cache-Control") == "no-store"
+
+            # 404 HTTPException also carries security headers.
+            not_found = await client.get("/no-such-route")
+            assert not_found.status == 404
+            assert not_found.headers.get("X-Frame-Options") == "DENY"
+            assert not_found.headers.get("X-Content-Type-Options") == "nosniff"
+        finally:
+            await client.close()
+
+    _run(scenario())
+
