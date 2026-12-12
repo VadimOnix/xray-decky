@@ -12,10 +12,14 @@ through the same start/stop/is_running surface.
 """
 
 import asyncio
-import json
 import os
-import tempfile
 from typing import Any, Dict, Optional
+
+from .core_process import (
+    PipeDrainer,
+    remove_config_file,
+    write_private_config,
+)
 
 SOCKS_PORT = 10808
 HTTP_PORT = 10809
@@ -160,6 +164,8 @@ class SingBoxManager:
         self.config_file: Optional[str] = None
         self.process: Optional[asyncio.subprocess.Process] = None
         self.process_id: Optional[int] = None
+        self._stdout_drainer: Optional[PipeDrainer] = None
+        self._stderr_drainer: Optional[PipeDrainer] = None
 
     def generate_config(
         self,
@@ -167,14 +173,34 @@ class SingBoxManager:
         tun_mode: bool = False,
         outbound_interface: Optional[str] = None,
     ) -> str:
-        """Write a sing-box config to a temp file and return its path."""
-        config_dir = tempfile.gettempdir()
-        config_file = os.path.join(config_dir, f"singbox-config-{os.getpid()}.json")
+        """Write a sing-box config to a private 0o600 file and return its path."""
+        if self.config_file and not self.is_running():
+            remove_config_file(self.config_file)
+            self.config_file = None
         config = build_singbox_config(profile, tun_mode, outbound_interface)
-        with open(config_file, "w", encoding="utf-8") as f:
-            json.dump(config, f, indent=2)
+        config_file = write_private_config("singbox", config)
         self.config_file = config_file
         return config_file
+
+    async def _cleanup_drainers(self) -> None:
+        drainers = [
+            d for d in (self._stdout_drainer, self._stderr_drainer) if d is not None
+        ]
+        self._stdout_drainer = None
+        self._stderr_drainer = None
+        if drainers:
+            await asyncio.gather(
+                *(d.cancel() for d in drainers), return_exceptions=True
+            )
+
+    async def _cleanup_failed_start(self, config_file: Optional[str]) -> None:
+        await self._cleanup_drainers()
+        remove_config_file(config_file)
+        if self.config_file and self.config_file != config_file:
+            remove_config_file(self.config_file)
+        self.process = None
+        self.process_id = None
+        self.config_file = None
 
     async def start(self, config_file: str) -> Dict[str, Any]:
         """
@@ -186,12 +212,14 @@ class SingBoxManager:
         """
         try:
             if not os.path.exists(self.binary_path):
+                await self._cleanup_failed_start(config_file)
                 return {
                     "success": False,
                     "error": f"sing-box binary not found at {self.binary_path}",
                     "errorCode": "BINARY_NOT_FOUND",
                 }
             if not os.access(self.binary_path, os.X_OK):
+                await self._cleanup_failed_start(config_file)
                 return {
                     "success": False,
                     "error": f"sing-box binary is not executable: {self.binary_path}",
@@ -208,20 +236,25 @@ class SingBoxManager:
             )
             self.process_id = self.process.pid
             self.config_file = config_file
+            self._stdout_drainer = PipeDrainer(self.process.stdout)
+            self._stderr_drainer = PipeDrainer(self.process.stderr)
 
-            # Give it a moment to fail fast on a bad config/port conflict.
-            await asyncio.sleep(0.5)
+            # Fail fast on immediate crash while giving a healthy process 0.5 s.
+            try:
+                await asyncio.wait_for(self.process.wait(), timeout=0.5)
+            except asyncio.TimeoutError:
+                pass
 
             if self.process.returncode is not None:
-                stderr = await self.process.stderr.read()
-                stdout = await self.process.stdout.read()
-                stderr_text = (
-                    stderr.decode("utf-8", errors="ignore").strip() if stderr else ""
+                await asyncio.gather(
+                    self._stdout_drainer.finish(timeout=1.0),
+                    self._stderr_drainer.finish(timeout=1.0),
+                    return_exceptions=True,
                 )
-                stdout_text = (
-                    stdout.decode("utf-8", errors="ignore").strip() if stdout else ""
-                )
+                stderr_text = self._stderr_drainer.text()
+                stdout_text = self._stdout_drainer.text()
                 error_msg = stderr_text or stdout_text or "Unknown error"
+                await self._cleanup_failed_start(config_file)
                 return {
                     "success": False,
                     "error": f"sing-box process failed to start: {error_msg}",
@@ -230,6 +263,7 @@ class SingBoxManager:
 
             return {"success": True, "processId": self.process_id}
         except Exception as e:
+            await self._cleanup_failed_start(config_file)
             return {
                 "success": False,
                 "error": f"Failed to start sing-box: {str(e)}",
@@ -237,9 +271,13 @@ class SingBoxManager:
             }
 
     async def stop(self) -> Dict[str, Any]:
-        """Stop the sing-box process and remove its temp config file."""
+        """Stop the sing-box process, cancel pipe drainers, and remove config."""
         try:
             if self.process is None:
+                await self._cleanup_drainers()
+                remove_config_file(self.config_file)
+                self.config_file = None
+                self.process_id = None
                 return {"success": True, "message": "No process running"}
 
             # It may already have exited (e.g. crash handled by the
@@ -258,11 +296,8 @@ class SingBoxManager:
                     pass
                 await self.process.wait()
 
-            if self.config_file and os.path.exists(self.config_file):
-                try:
-                    os.remove(self.config_file)
-                except Exception:
-                    pass  # Ignore cleanup errors
+            await self._cleanup_drainers()
+            remove_config_file(self.config_file)
 
             self.process = None
             self.process_id = None
