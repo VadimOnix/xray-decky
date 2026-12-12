@@ -78,6 +78,7 @@ function boot(
 let booted: Booted | null = null;
 
 afterEach(() => {
+  vi.useRealTimers();
   booted?.dom.window.close();
   booted = null;
 });
@@ -259,5 +260,215 @@ describe('pairing via the QR token', () => {
     booted.el('export-copy-links').click();
     booted.el('export-copy-sub').click();
     expect(writeText).not.toHaveBeenCalled();
+  });
+});
+
+describe('polling lifecycle, rate limits, DOM semantics, and restricted storage', () => {
+  it('stops polling immediately on 401 and clears stored token', async () => {
+    vi.useFakeTimers();
+    const dom = new JSDOM(adminHtml, {
+      url: 'https://192.168.1.5:8765/admin#token=expired-tok',
+      runScripts: 'outside-only',
+      pretendToBeVisual: true,
+    });
+    const { window } = dom;
+    const fetchMock = vi.fn(async (path: string) => {
+      if (path === '/api/v1/status') {
+        return {
+          status: 401,
+          json: async () => ({ success: false, error: 'Invalid or missing admin token' }),
+        };
+      }
+      return { status: 401, json: async () => ({ success: false }) };
+    });
+    (window as unknown as { fetch: unknown }).fetch = fetchMock;
+    window.eval(adminJs);
+    booted = {
+      dom,
+      doc: window.document,
+      fetchMock,
+      el: (id: string) => window.document.getElementById(id)!,
+    };
+
+    await flush();
+    const statusCallsAt401 = fetchMock.mock.calls.filter((c) => c[0] === '/api/v1/status').length;
+    expect(statusCallsAt401).toBe(1);
+    expect(window.sessionStorage.getItem('xray-decky-admin-token')).toBeNull();
+    expect(booted.el('locked').hidden).toBe(false);
+
+    // Advance 15 seconds — must NOT keep polling and trigger 429 lockout!
+    await vi.advanceTimersByTimeAsync(15000);
+    const statusCallsAfter = fetchMock.mock.calls.filter((c) => c[0] === '/api/v1/status').length;
+    expect(statusCallsAfter).toBe(1);
+  });
+
+  it('handles 429 on tokenForm submit and re-enables submit button', async () => {
+    const dom = new JSDOM(adminHtml, {
+      url: 'https://192.168.1.5:8765/admin',
+      runScripts: 'outside-only',
+      pretendToBeVisual: true,
+    });
+    const { window } = dom;
+    const fetchMock = vi.fn(async () => ({
+      status: 429,
+      json: async () => ({ success: false, error: 'Too many attempts — try again shortly' }),
+    }));
+    (window as unknown as { fetch: unknown }).fetch = fetchMock;
+    window.eval(adminJs);
+    booted = {
+      dom,
+      doc: window.document,
+      fetchMock,
+      el: (id: string) => window.document.getElementById(id)!,
+    };
+
+    const input = booted.el('token-input') as HTMLInputElement;
+    const submitBtn = booted
+      .el('token-form')
+      .querySelector('button[type="submit"]') as HTMLButtonElement;
+    input.value = 'bad-token';
+    booted
+      .el('token-form')
+      .dispatchEvent(new window.Event('submit', { bubbles: true, cancelable: true }));
+    await flush();
+
+    expect(booted.el('locked').hidden).toBe(false);
+    expect(booted.el('token-error').hidden).toBe(false);
+    expect(booted.el('token-error').textContent).toContain('Too many attempts');
+    expect(submitBtn.disabled).toBe(false);
+  });
+
+  it('pauses polling while document is hidden and resumes on visible', async () => {
+    vi.useFakeTimers();
+    const dom = new JSDOM(adminHtml, {
+      url: 'https://192.168.1.5:8765/admin#token=live-tok',
+      runScripts: 'outside-only',
+      pretendToBeVisual: true,
+    });
+    const { window } = dom;
+    let isHidden = false;
+    Object.defineProperty(window.document, 'hidden', {
+      get: () => isHidden,
+      configurable: true,
+    });
+    const fetchMock = vi.fn<(path: string) => Promise<unknown>>(async () => ({
+      status: 200,
+      json: async () => ({
+        success: true,
+        connection: { status: 'disconnected' },
+        config: null,
+        tun: { enabled: false, hasPrivileges: false },
+        killSwitch: { enabled: false, isActive: false },
+      }),
+    }));
+    (window as unknown as { fetch: unknown }).fetch = fetchMock;
+    window.eval(adminJs);
+    booted = {
+      dom,
+      doc: window.document,
+      fetchMock,
+      el: (id: string) => window.document.getElementById(id)!,
+    };
+
+    await flush();
+    const callsInitial = fetchMock.mock.calls.filter((c) => c[0] === '/api/v1/status').length;
+    expect(callsInitial).toBe(1);
+
+    // Hide tab -> zero additional polls over 15s.
+    isHidden = true;
+    window.document.dispatchEvent(new window.Event('visibilitychange'));
+    await vi.advanceTimersByTimeAsync(15000);
+    expect(fetchMock.mock.calls.filter((c) => c[0] === '/api/v1/status').length).toBe(1);
+
+    // Show tab -> resumes immediately.
+    isHidden = false;
+    window.document.dispatchEvent(new window.Event('visibilitychange'));
+    await flush();
+    expect(fetchMock.mock.calls.filter((c) => c[0] === '/api/v1/status').length).toBe(2);
+  });
+
+  it('renders server rows without nested buttons and marks active row with aria-current', async () => {
+    const dom = new JSDOM(adminHtml, {
+      url: 'https://192.168.1.5:8765/admin#token=prof-tok',
+      runScripts: 'outside-only',
+      pretendToBeVisual: true,
+    });
+    const { window } = dom;
+    const fetchMock = vi.fn(async (path: string) => {
+      if (path === '/api/v1/profiles') {
+        return {
+          status: 200,
+          json: async () => ({
+            success: true,
+            activeId: 'p1',
+            profiles: [
+              { id: 'p1', name: 'Tokyo', protocol: 'vless', address: 'jp.example.com', port: 443 },
+              {
+                id: 'p2',
+                name: 'Frankfurt',
+                protocol: 'trojan',
+                address: 'de.example.com',
+                port: 443,
+              },
+            ],
+            subscription: null,
+          }),
+        };
+      }
+      return { status: 200, json: async () => ({ success: true }) };
+    });
+    (window as unknown as { fetch: unknown }).fetch = fetchMock;
+    window.eval(adminJs);
+    booted = {
+      dom,
+      doc: window.document,
+      fetchMock,
+      el: (id: string) => window.document.getElementById(id)!,
+    };
+
+    await flush();
+    expect(booted.doc.querySelectorAll('button button').length).toBe(0);
+    const selectBtns = booted.doc.querySelectorAll('.server-select');
+    const delBtns = booted.doc.querySelectorAll('.server-delete');
+    expect(selectBtns.length).toBe(2);
+    expect(delBtns.length).toBe(2);
+    expect(selectBtns[0].getAttribute('aria-current')).toBe('true');
+    expect(selectBtns[1].hasAttribute('aria-current')).toBe(false);
+  });
+
+  it('boots cleanly when localStorage and sessionStorage throw SecurityError', async () => {
+    const dom = new JSDOM(adminHtml, {
+      url: 'https://192.168.1.5:8765/admin#token=private-tok',
+      runScripts: 'outside-only',
+      pretendToBeVisual: true,
+    });
+    const { window } = dom;
+    Object.defineProperty(window, 'localStorage', {
+      get() {
+        throw new Error('SecurityError');
+      },
+      configurable: true,
+    });
+    Object.defineProperty(window, 'sessionStorage', {
+      get() {
+        throw new Error('SecurityError');
+      },
+      configurable: true,
+    });
+    const fetchMock = vi.fn(async () => ({
+      status: 200,
+      json: async () => ({ success: true, connection: { status: 'disconnected' } }),
+    }));
+    (window as unknown as { fetch: unknown }).fetch = fetchMock;
+    window.eval(adminJs);
+    booted = {
+      dom,
+      doc: window.document,
+      fetchMock,
+      el: (id: string) => window.document.getElementById(id)!,
+    };
+
+    await flush();
+    expect(booted.el('panel').hidden).toBe(false);
   });
 });
