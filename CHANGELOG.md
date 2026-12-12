@@ -7,6 +7,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- Added safe, opt-out pseudonymous `x-hwid` support for commercial subscription
+  panels (random 32-hex per-install ID with one-time migration from the user's
+  `.config/xray-decky/hwid` workaround file, sent only over HTTPS and stripped
+  on cross-origin redirects or HTTPS→HTTP downgrades, passed to `curl` via
+  stdin `--config -`, never logged, and controllable with a toggle +
+  confirmation-guarded Regenerate button in the Web Admin Panel).
+
 ### Security
 
 - Authenticated the LAN QR import endpoint (`POST /import`) with a dedicated,
@@ -28,16 +37,32 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   subprocess environment, and automatic renewal within 30 days of expiry),
   moved generated xray-core and sing-box runtime configs to a private `0700`
   directory with `0600` permissions and boot-time cleanup, and passed
-  subscription URLs to `curl` via stdin (`--config -`) with `--proto =http,https`,
-  `--proto-redir =http,https`, and `--max-redirs 5`.
+  subscription URLs to `curl` via stdin (`--config -`) with `--proto =http,https`
+  and `--proto-redir =http,https`.
 - Removed unused raw `SettingsManager` RPC methods from the plugin backend and
   capped stored profiles (500) and subscription names (128 characters).
 - Hardened the runtime `xray-core` and `sing-box` downloaders to fail closed on
   missing or malformed version pins and SHA-256 checksums, enforce HTTPS-only
   transfers (`--proto =https --proto-redir =https`, `--connect-timeout 15`,
   explicit system CA bundle), require both `geoip.dat` and `geosite.dat` in
-  `xray-core` archives, and install binaries atomically via same-filesystem
-  staging and `os.replace()`.
+  `xray-core` archives, sweep stale staging directories, and install binaries
+  atomically via same-filesystem staging and `os.replace()`.
+- Closed TUN-mode IPv6 and DNS leaks: added fail-closed `XRAY_TUN_IPV6_BLOCK`
+  (`icmp6-adm-prohibited` with `DROP` fallback, gracefully skipped when IPv6 is
+  disabled on legacy or `iptables-nft` kernels), added OS-level `nat/OUTPUT`
+  private-DNS DNAT (`XRAY_TUN_DNS`) plus in-core port-53 proxy routing and
+  marked bootstrap DNS for both `xray-core` and `sing-box`, bound `direct`
+  outbounds to the physical interface in TUN mode, lowered the TUN default
+  route metric to `50` (outranking docked Ethernet metric `100`), and extended
+  `defaults/recover.sh` and plugin boot cleanup to tear down all TUN chains.
+- Redesigned Kill Switch around a shared `SO_MARK` / `fwmark` (`0x5852`)
+  instead of `--uid-owner 0`: proactively arms on TUN connect (zero leak window
+  on crashes or server switches), permits non-DNS LAN/link-local/mDNS/Steam
+  Remote Play traffic while keeping CGNAT (`100.64.0.0/10`) and public internet
+  blocked, supports live toggling while connected, separates `armed` from
+  blocking `isActive` status, guards management operations and binary downloads
+  while `BLOCKED`, disables unmarked interface-bypass subscription fetches
+  while armed, and reconciles leftover firewall chains unconditionally on boot.
 
 ### Changed
 
@@ -51,6 +76,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- Fixed Kill Switch `deactivate()` clearing in-memory `is_active` even when
+  `XRAY_KILLSWITCH` remained hooked in `OUTPUT`, and handled IPv6-disabled
+  kernels cleanly across both legacy `ip6tables` and `iptables-nft`.
 - Fixed cached `xray-core` and `sing-box` binaries staying pinned on older
   versions across plugin updates by tracking sidecar `.version` stamps (with
   binary `version` probe fallback), falling back to the persistent runtime

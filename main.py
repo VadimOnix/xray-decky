@@ -91,8 +91,11 @@ for _path in (PLUGIN_DIR, PLUGIN_DIR / "py_modules"):
 from settings import SettingsManager
 from backend.src.config_parser import validate_share_link, core_for_protocol
 from backend.src.importer import (
+    ensure_hwid_settings,
     import_link,
     refresh_subscription as refresh_subscription_flow,
+    regenerate_hwid as regenerate_subscription_hwid,
+    set_hwid_enabled,
 )
 from backend.src.error_codes import (
     ErrorCode,
@@ -487,6 +490,9 @@ class Plugin:
                             "get_traffic_stats": self.get_traffic_stats,
                             "check_updates": self.check_updates,
                             "export_profiles": self.export_profiles,
+                            "get_hwid_status": self.get_hwid_status,
+                            "toggle_hwid": self.toggle_hwid,
+                            "regenerate_hwid": self.regenerate_hwid,
                         },
                         token=ensure_admin_token(settings),
                         rate_limiter=shared_limiter,
@@ -2512,3 +2518,35 @@ class Plugin:
 
         except Exception as e:
             return {"enabled": False, "isActive": False, "error": str(e)}
+
+    # Subscription HWID Management (Issue #93)
+    async def get_hwid_status(self) -> Dict[str, Any]:
+        """Return whether pseudonymous HTTPS x-hwid is enabled and its value."""
+        try:
+            return create_success_response(ensure_hwid_settings(settings))
+        except Exception as e:
+            return create_error_response(
+                ErrorCode.UNKNOWN_ERROR, f"Failed to read HWID status: {str(e)}"
+            )
+
+    async def toggle_hwid(self, enabled: bool) -> Dict[str, Any]:
+        """Enable or disable attaching x-hwid to HTTPS subscription fetches."""
+        try:
+            if not isinstance(enabled, bool):
+                return create_error_response(
+                    ErrorCode.INVALID_CONFIG, "Expected boolean enabled flag"
+                )
+            return create_success_response(set_hwid_enabled(settings, enabled))
+        except Exception as e:
+            return create_error_response(
+                ErrorCode.UNKNOWN_ERROR, f"Failed to toggle HWID: {str(e)}"
+            )
+
+    async def regenerate_hwid(self) -> Dict[str, Any]:
+        """Generate and persist a fresh random 32-hex pseudonymous HWID."""
+        try:
+            return create_success_response(regenerate_subscription_hwid(settings))
+        except Exception as e:
+            return create_error_response(
+                ErrorCode.UNKNOWN_ERROR, f"Failed to regenerate HWID: {str(e)}"
+            )

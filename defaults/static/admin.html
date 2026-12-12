@@ -219,6 +219,35 @@
                 <span class="switch-track" aria-hidden="true"><span class="switch-thumb"></span></span>
               </label>
             </div>
+            <div class="option-row">
+              <div class="option-text">
+                <span class="option-name" data-i18n="options.hwid">Subscription HWID</span>
+                <span class="option-desc" data-i18n="options.hwidDesc"
+                  >Send a random device ID header over HTTPS for subscription panels</span
+                >
+                <div class="hwid-meta">
+                  <code id="hwid-value" class="mono hwid-value">—</code>
+                  <button
+                    id="hwid-regen-btn"
+                    class="btn btn-ghost btn-small"
+                    type="button"
+                    data-i18n="options.hwidRegen"
+                  >
+                    Regenerate
+                  </button>
+                </div>
+              </div>
+              <label class="switch">
+                <input
+                  id="hwid-toggle"
+                  type="checkbox"
+                  role="switch"
+                  data-i18n-aria="options.hwid"
+                  aria-label="Subscription HWID"
+                />
+                <span class="switch-track" aria-hidden="true"><span class="switch-thumb"></span></span>
+              </label>
+            </div>
             <p id="options-note" class="option-note" hidden></p>
           </section>
 

@@ -18,6 +18,11 @@ from typing import Any, Awaitable, Callable, Dict, List, Optional
 
 from aiohttp import web
 
+from .importer import (
+    ensure_hwid_settings,
+    regenerate_hwid as _regenerate_hwid,
+    set_hwid_enabled,
+)
 from .profile_store import MAX_SUBSCRIPTION_NAME_LEN
 
 
@@ -412,7 +417,24 @@ def register_admin_routes(
         connection = await handlers["get_connection_status"]()
         config_result = await handlers["get_vless_config"]()
         tun_pref = settings.getSetting("tunMode", {})
-        kill_pref = settings.getSetting("killSwitch", {})
+        if "get_kill_switch_status" in handlers:
+            ks_status = await handlers["get_kill_switch_status"]()
+            ks_payload = {
+                "enabled": bool(ks_status.get("enabled", False)),
+                "isActive": bool(ks_status.get("isActive", False)),
+                "armed": bool(ks_status.get("armed", False)),
+            }
+        else:
+            kill_pref = settings.getSetting("killSwitch", {})
+            ks_payload = {
+                "enabled": bool(kill_pref.get("enabled", False)),
+                "isActive": bool(kill_pref.get("isActive", False)),
+                "armed": False,
+            }
+        if "get_hwid_status" in handlers:
+            hwid_raw = await handlers["get_hwid_status"]()
+        else:
+            hwid_raw = ensure_hwid_settings(settings)
         return web.json_response(
             {
                 "success": True,
@@ -422,9 +444,10 @@ def register_admin_routes(
                     "enabled": bool(tun_pref.get("enabled", False)),
                     "hasPrivileges": bool(tun_pref.get("hasPrivileges", False)),
                 },
-                "killSwitch": {
-                    "enabled": bool(kill_pref.get("enabled", False)),
-                    "isActive": bool(kill_pref.get("isActive", False)),
+                "killSwitch": ks_payload,
+                "hwid": {
+                    "enabled": bool(hwid_raw.get("enabled", True)),
+                    "hwid": str(hwid_raw.get("hwid", "")),
                 },
             }
         )
@@ -619,6 +642,34 @@ def register_admin_routes(
         status = 200 if result.get("success", False) else 400
         return web.json_response(result, status=status)
 
+    async def api_hwid(request: web.Request) -> web.Response:
+        denied = _guard(request, require_json=True)
+        if denied is not None:
+            return denied
+        body = await _body_json(request)
+        if body is None or not isinstance(body.get("enabled"), bool):
+            return web.json_response(
+                {"success": False, "error": 'Expected JSON body {"enabled": bool}'},
+                status=400,
+            )
+        if "toggle_hwid" in handlers:
+            result = await handlers["toggle_hwid"](body["enabled"])
+        else:
+            result = {"success": True, **set_hwid_enabled(settings, body["enabled"])}
+        status = 200 if result.get("success", False) else 502
+        return web.json_response(result, status=status)
+
+    async def api_hwid_regenerate(request: web.Request) -> web.Response:
+        denied = _guard(request, allow_empty_body=True)
+        if denied is not None:
+            return denied
+        if "regenerate_hwid" in handlers:
+            result = await handlers["regenerate_hwid"]()
+        else:
+            result = {"success": True, **_regenerate_hwid(settings)}
+        status = 200 if result.get("success", False) else 502
+        return web.json_response(result, status=status)
+
     app.router.add_get("/admin", get_admin_page)
     if static_dir.is_dir():
         app.router.add_routes([web.static("/admin/static", str(static_dir))])
@@ -627,6 +678,8 @@ def register_admin_routes(
     app.router.add_post("/api/v1/tun", api_tun)
     app.router.add_post("/api/v1/killswitch", api_killswitch)
     app.router.add_post("/api/v1/killswitch/deactivate", api_killswitch_deactivate)
+    app.router.add_post("/api/v1/hwid", api_hwid)
+    app.router.add_post("/api/v1/hwid/regenerate", api_hwid_regenerate)
     app.router.add_post("/api/v1/import", api_import)
     app.router.add_get("/api/v1/profiles", api_profiles)
     app.router.add_post("/api/v1/profiles/activate", api_profile_activate)

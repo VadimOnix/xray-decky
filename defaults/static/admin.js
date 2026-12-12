@@ -80,6 +80,11 @@
       'options.tunDesc': 'Route all system traffic through the proxy',
       'options.ks': 'Kill switch',
       'options.ksDesc': 'Block all traffic if the proxy drops unexpectedly',
+      'options.hwid': 'Subscription HWID',
+      'options.hwidDesc': 'Send a random device ID header over HTTPS for subscription panels',
+      'options.hwidRegen': 'Regenerate',
+      'options.hwidConfirm':
+        'Generate a new random Subscription HWID? Some providers count each ID as a separate device slot.',
       'options.tunNote':
         'TUN mode is enabled but privileges are missing — see ' +
         'INSTALLATION.md on the Deck.',
@@ -149,6 +154,8 @@
       'toast.toggleOn': '{label} enabled',
       'toast.toggleOff': '{label} disabled',
       'toast.toggleFail': 'Failed to toggle {label}',
+      'toast.hwidRegen': 'Subscription HWID regenerated',
+      'toast.hwidRegenFail': 'Failed to regenerate HWID',
     },
     ru: {
       'lang.self': 'RU',
@@ -219,6 +226,11 @@
       'options.tunDesc': 'Направлять весь системный трафик через прокси',
       'options.ks': 'Kill switch',
       'options.ksDesc': 'Блокировать весь трафик при внезапном обрыве прокси',
+      'options.hwid': 'HWID для подписок',
+      'options.hwidDesc': 'Отправлять случайный ID устройства по HTTPS для панелей подписок',
+      'options.hwidRegen': 'Обновить ID',
+      'options.hwidConfirm':
+        'Сгенерировать новый случайный HWID для подписок? Некоторые провайдеры считают каждый ID как отдельный слот устройства.',
       'options.tunNote':
         'Режим TUN включён, но нет прав — см. INSTALLATION.md на Deck.',
       'import.title': 'Импорт конфигурации',
@@ -287,6 +299,8 @@
       'toast.toggleOn': '{label} включён',
       'toast.toggleOff': '{label} выключен',
       'toast.toggleFail': 'Не удалось переключить: {label}',
+      'toast.hwidRegen': 'HWID для подписок обновлён',
+      'toast.hwidRegenFail': 'Не удалось обновить HWID',
     },
   }
 
@@ -422,6 +436,9 @@
     graphUpPeak: document.getElementById('graph-up-peak'),
     tunToggle: document.getElementById('tun-toggle'),
     killswitchToggle: document.getElementById('killswitch-toggle'),
+    hwidToggle: document.getElementById('hwid-toggle'),
+    hwidValue: document.getElementById('hwid-value'),
+    hwidRegenBtn: document.getElementById('hwid-regen-btn'),
     optionsNote: document.getElementById('options-note'),
     importForm: document.getElementById('import-form'),
     importSub: document.getElementById('import-sub'),
@@ -757,7 +774,9 @@
     if (!state.busy) {
       els.tunToggle.checked = Boolean(data.tun && data.tun.enabled)
       els.killswitchToggle.checked = Boolean(data.killSwitch && data.killSwitch.enabled)
+      els.hwidToggle.checked = Boolean(data.hwid ? data.hwid.enabled : true)
     }
+    els.hwidValue.textContent = data.hwid && data.hwid.hwid ? String(data.hwid.hwid) : '—'
     if (data.tun && data.tun.enabled && !data.tun.hasPrivileges) {
       els.optionsNote.textContent = t('options.tunNote')
       els.optionsNote.hidden = false
@@ -1338,6 +1357,28 @@
 
   bindToggle(els.tunToggle, '/api/v1/tun', 'enabled', 'options.tun')
   bindToggle(els.killswitchToggle, '/api/v1/killswitch', 'enabled', 'options.ks')
+  bindToggle(els.hwidToggle, '/api/v1/hwid', 'enabled', 'options.hwid')
+
+  els.hwidRegenBtn.addEventListener('click', function () {
+    if (state.busy) return
+    if (!window.confirm(t('options.hwidConfirm'))) return
+    els.hwidRegenBtn.disabled = true
+    withBusy(api('/api/v1/hwid/regenerate', { method: 'POST' }))
+      .then(function (res) {
+        if (!res) return
+        if (res.status === 200 && res.data.success !== false) {
+          if (res.data.hwid) {
+            els.hwidValue.textContent = String(res.data.hwid)
+          }
+          toast(t('toast.hwidRegen'))
+        } else {
+          toast(res.data.error || t('toast.hwidRegenFail'), true)
+        }
+      })
+      .then(function () {
+        els.hwidRegenBtn.disabled = false
+      })
+  })
 
   els.importForm.addEventListener('submit', function (e) {
     e.preventDefault()

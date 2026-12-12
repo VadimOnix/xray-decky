@@ -538,4 +538,88 @@ describe('polling lifecycle, rate limits, DOM semantics, and restricted storage'
     expect(signals['/api/v1/connection']?.aborted).toBe(true);
     expect(signals['/api/v1/profiles/activate']?.aborted).toBe(true);
   });
+
+  it('renders subscription HWID, toggles /api/v1/hwid, and guards regenerate behind confirm()', async () => {
+    const dom = new JSDOM(adminHtml, {
+      url: 'https://192.168.1.5:8765/admin#token=hwid-tok',
+      runScripts: 'outside-only',
+      pretendToBeVisual: true,
+    });
+    const { window } = dom;
+    let hwidState = { enabled: true, hwid: '0123456789abcdef0123456789abcdef' };
+    const calls: Array<{ path: string; method: string; body?: string }> = [];
+
+    const fetchMock = vi.fn(async (path: string, init?: { method?: string; body?: string }) => {
+      calls.push({ path, method: init?.method || 'GET', body: init?.body });
+      if (path === '/api/v1/hwid') {
+        const parsed = JSON.parse(init?.body || '{}') as { enabled: boolean };
+        hwidState = { ...hwidState, enabled: parsed.enabled };
+        return { status: 200, json: async () => ({ success: true, ...hwidState }) };
+      }
+      if (path === '/api/v1/hwid/regenerate') {
+        hwidState = { ...hwidState, hwid: 'fedcba9876543210fedcba9876543210' };
+        return { status: 200, json: async () => ({ success: true, ...hwidState }) };
+      }
+      return {
+        status: 200,
+        json: async () => ({
+          success: true,
+          connection: { status: 'disconnected' },
+          config: null,
+          tun: { enabled: false, hasPrivileges: false },
+          killSwitch: { enabled: false, isActive: false, armed: false },
+          hwid: hwidState,
+        }),
+      };
+    });
+    const confirmMock = vi.fn(() => false);
+    (window as unknown as { fetch: unknown; confirm: unknown }).fetch = fetchMock;
+    (window as unknown as { confirm: unknown }).confirm = confirmMock;
+    window.eval(adminJs);
+
+    booted = {
+      dom,
+      doc: window.document,
+      fetchMock,
+      el: (id: string) => {
+        const node = window.document.getElementById(id);
+        if (!node) throw new Error(`#${id} missing`);
+        return node;
+      },
+    };
+    await flush();
+
+    const toggle = booted.el('hwid-toggle') as HTMLInputElement;
+    const valueEl = booted.el('hwid-value');
+    const regenBtn = booted.el('hwid-regen-btn') as HTMLButtonElement;
+
+    expect(toggle.checked).toBe(true);
+    expect(valueEl.textContent).toBe('0123456789abcdef0123456789abcdef');
+
+    // Toggle off -> POST /api/v1/hwid {"enabled": false}
+    toggle.checked = false;
+    toggle.dispatchEvent(new window.Event('change'));
+    await flush();
+    expect(
+      calls.some(
+        (c) => c.path === '/api/v1/hwid' && c.method === 'POST' && c.body === '{"enabled":false}'
+      )
+    ).toBe(true);
+
+    // Regenerate cancelled via confirm() -> MUST NOT POST /api/v1/hwid/regenerate
+    regenBtn.click();
+    await flush();
+    expect(confirmMock).toHaveBeenCalledTimes(1);
+    expect(calls.some((c) => c.path === '/api/v1/hwid/regenerate')).toBe(false);
+    expect(valueEl.textContent).toBe('0123456789abcdef0123456789abcdef');
+
+    // Regenerate accepted -> POST /api/v1/hwid/regenerate and updates #hwid-value
+    confirmMock.mockReturnValue(true);
+    regenBtn.click();
+    await flush();
+    expect(calls.some((c) => c.path === '/api/v1/hwid/regenerate' && c.method === 'POST')).toBe(
+      true
+    );
+    expect(valueEl.textContent).toBe('fedcba9876543210fedcba9876543210');
+  });
 });
