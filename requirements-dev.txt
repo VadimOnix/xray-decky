@@ -11,6 +11,6 @@
 # Bump these on purpose, in a commit that also fixes any new findings.
 
 aiohttp>=3.9.0,<4
-pytest>=8.0,<9
+pytest>=9.2.0,<10
 pytest-asyncio>=0.23,<2
 ruff>=0.15,<0.16
