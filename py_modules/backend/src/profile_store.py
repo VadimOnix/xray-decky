@@ -45,6 +45,11 @@ class ProfileStore:
     def __init__(self, settings) -> None:
         self._settings = settings
 
+    @property
+    def settings(self):
+        """Read-only access to the backing SettingsManager."""
+        return self._settings
+
     # ----- persistence helpers -----
 
     def _load(self) -> Dict[str, Any]:
