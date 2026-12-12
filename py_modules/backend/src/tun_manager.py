@@ -1,8 +1,12 @@
 """
-TUN Manager - Manages TUN mode privileges and interface
+TUN Manager - Manages TUN mode privileges, interface, routes, IPv6 leak
+protection, and OS-level private-DNS redirection.
 
 Handles zero-subprocess privilege checking (Linux CAP_NET_ADMIN via
-/proc/self/status) and TUN interface/route management for system-wide routing.
+/proc/self/status), Ethernet-safe default routing (metric 50), fail-closed
+IPv6 rejection (XRAY_TUN_IPV6_BLOCK), and nat/OUTPUT private-DNS redirection
+(XRAY_TUN_DNS) so same-subnet home-router DNS cannot bypass xray0 via Linux
+Longest Prefix Match.
 """
 
 import asyncio
@@ -10,9 +14,28 @@ import os
 import time
 from typing import Any, Dict, List, Optional, Tuple
 
+from .net_env import (
+    LAN_IPV6_CIDRS,
+    PRIVATE_DNS_IPV4_CIDRS,
+    PROXY_FWMARK_HEX,
+    TUN_DNS_TARGET,
+    TUN_INTERFACE,
+    clean_subprocess_env,
+    ipv6_available,
+    is_iptables_unavailable,
+    run_iptables,
+)
+
 _PRIVILEGE_CACHE_TTL = 3600.0
 # CAP_NET_ADMIN is capability bit 12 in Linux /proc/self/status CapEff bitmask.
 _CAP_NET_ADMIN_BIT = 12
+
+TUN_IPV6_CHAIN = "XRAY_TUN_IPV6_BLOCK"
+TUN_DNS_CHAIN = "XRAY_TUN_DNS"
+
+_IPV4 = "iptables"
+_IPV6 = "ip6tables"
+_MAX_JUMP_DELETES = 10
 
 
 def _read_effective_cap_net_admin() -> Optional[bool]:
@@ -36,15 +59,13 @@ def _read_effective_cap_net_admin() -> Optional[bool]:
 
 class TUNManager:
     """
-    Manages TUN mode privileges and interface.
-
-    Responsibilities:
-    - Check if plugin has required privileges (CAP_NET_ADMIN) without spawning subprocesses
-    - Manage TUN interface and default-route lifecycle safely
+    Manages TUN mode privileges, interface, IPv4 routing, IPv6 leak block,
+    and OS-level private-DNS redirection.
     """
 
-    TUN_INTERFACE = "xray0"
-    ROUTE_METRIC = 100
+    TUN_INTERFACE = TUN_INTERFACE
+    # Outranks both docked wired Ethernet (NetworkManager metric 100) and Wi-Fi (metric 600).
+    ROUTE_METRIC = 50
 
     def __init__(self):
         """Initialize TUNManager."""
@@ -56,12 +77,13 @@ class TUNManager:
     async def _run_ip(
         self, *args: str, timeout: float = 5.0
     ) -> Tuple[int, bytes, bytes]:
-        """Run ``ip <args>`` with a bounded timeout and zombie-free reaping."""
+        """Run ``ip <args>`` with a scrubbed env, bounded timeout, and zombie-free reaping."""
         proc = await asyncio.create_subprocess_exec(
             "ip",
             *args,
             stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.PIPE,
+            env=clean_subprocess_env(),
         )
         try:
             stdout, stderr = await asyncio.wait_for(
@@ -189,14 +211,13 @@ class TUNManager:
         The physical interface to bind to in order to leave the tunnel, or None
         when there is nothing to bypass.
 
-        ``setup_system_route`` installs ``default dev xray0 metric 100``, which
-        outranks the physical default (DHCP gives it metric 600). While that
-        route is in place *every* socket the plugin itself opens is pulled into
-        the tunnel — xray's own outbound escapes only because it sets
-        sockopt.interface. Callers that must reach the network independently of
-        the tunnel's health (fetching a subscription, for one) bind to the
-        device returned here; ``curl --interface`` and SO_BINDTODEVICE override
-        the routing table's choice of device.
+        ``setup_system_route`` installs ``default dev xray0 metric 50``, which
+        outranks both wired Ethernet (metric 100) and Wi-Fi (metric 600). While
+        that route is in place *every* socket the plugin itself opens is pulled
+        into the tunnel — the core's own outbound escapes only because it binds
+        to the physical interface and sets PROXY_FWMARK. Callers that must reach
+        the network independently of the tunnel's health (when Kill Switch is
+        not armed) bind to the device returned here.
 
         Returns None when no TUN default route is installed, so callers can skip
         an attempt that would merely duplicate the plain one.
@@ -206,10 +227,232 @@ class TUNManager:
             return None
         return next((dev for dev in devices if dev != self.TUN_INTERFACE), None)
 
+    async def _remove_ipv6_block(self) -> None:
+        """Remove XRAY_TUN_IPV6_BLOCK jumps and chain from ip6tables (idempotent)."""
+        if not ipv6_available():
+            return
+        for _ in range(_MAX_JUMP_DELETES):
+            rc, _ = await run_iptables(_IPV6, ["-D", "OUTPUT", "-j", TUN_IPV6_CHAIN])
+            if rc != 0:
+                break
+        await run_iptables(_IPV6, ["-F", TUN_IPV6_CHAIN])
+        await run_iptables(_IPV6, ["-X", TUN_IPV6_CHAIN])
+
+    async def _setup_ipv6_block(self) -> Optional[str]:
+        """
+        Install fail-closed IPv6 rejection chain (XRAY_TUN_IPV6_BLOCK) in
+        ip6tables filter/OUTPUT so global IPv6 traffic and IPv6 DNS fail over
+        immediately to IPv4 over xray0 without leaking packets on the wire.
+
+        Returns None on success or graceful skip (IPv6 disabled / ip6tables
+        unavailable on legacy or nft backend), or an error string on failure.
+        """
+        if not ipv6_available():
+            return None
+
+        rc, err = await run_iptables(_IPV6, ["-F", TUN_IPV6_CHAIN])
+        if is_iptables_unavailable(rc, err):
+            print(
+                "Xray Decky Plugin: ip6tables unavailable; skipping TUN IPv6 block"
+            )
+            return None
+
+        await self._remove_ipv6_block()
+        await run_iptables(_IPV6, ["-N", TUN_IPV6_CHAIN])
+        rc, err = await run_iptables(_IPV6, ["-F", TUN_IPV6_CHAIN])
+        if rc != 0:
+            if is_iptables_unavailable(rc, err):
+                return None
+            return err or "ip6tables -F failed"
+
+        # Rules in exact order. Allowed rules use -j RETURN (never -j ACCEPT)
+        # so packets still traverse XRAY_KILLSWITCH and any user OUTPUT rules.
+        rule_specs: List[Tuple[List[str], bool]] = [
+            (["-A", TUN_IPV6_CHAIN, "-o", "lo", "-j", "RETURN"], False),
+            (
+                ["-A", TUN_IPV6_CHAIN, "-m", "mark", "--mark", PROXY_FWMARK_HEX, "-j", "RETURN"],
+                False,
+            ),
+            (["-A", TUN_IPV6_CHAIN, "-p", "udp", "--dport", "53"], True),
+            (["-A", TUN_IPV6_CHAIN, "-p", "tcp", "--dport", "53"], True),
+            (["-A", TUN_IPV6_CHAIN, "-p", "tcp", "--dport", "853"], True),
+            *[
+                (["-A", TUN_IPV6_CHAIN, "-d", cidr, "-j", "RETURN"], False)
+                for cidr in LAN_IPV6_CIDRS
+            ],
+            (["-A", TUN_IPV6_CHAIN], True),
+        ]
+
+        use_drop = False
+        for base_rule, is_reject in rule_specs:
+            if not is_reject:
+                rc, err = await run_iptables(_IPV6, base_rule)
+                if rc != 0:
+                    await self._remove_ipv6_block()
+                    if is_iptables_unavailable(rc, err):
+                        return None
+                    return err or "ip6tables rule failed"
+                continue
+
+            if not use_drop:
+                rc, err = await run_iptables(
+                    _IPV6,
+                    [*base_rule, "-j", "REJECT", "--reject-with", "icmp6-adm-prohibited"],
+                )
+                if rc == 0:
+                    continue
+                # Minimal kernel without ip6t_REJECT: fall back to fail-closed DROP.
+                use_drop = True
+
+            rc, err = await run_iptables(_IPV6, [*base_rule, "-j", "DROP"])
+            if rc != 0:
+                await self._remove_ipv6_block()
+                if is_iptables_unavailable(rc, err):
+                    return None
+                return err or "ip6tables DROP rule failed"
+
+        rc, err = await run_iptables(
+            _IPV6, ["-I", "OUTPUT", "1", "-j", TUN_IPV6_CHAIN]
+        )
+        if rc != 0:
+            await self._remove_ipv6_block()
+            if is_iptables_unavailable(rc, err):
+                return None
+            return err or "ip6tables OUTPUT hook failed"
+
+        return None
+
+    async def ensure_ipv6_block_first(self) -> None:
+        """
+        Keep XRAY_TUN_IPV6_BLOCK at ip6tables OUTPUT position 1 ahead of
+        XRAY_KILLSWITCH so dual-stack apps still receive instant REJECT
+        failover when Kill Switch is toggled ON live while connected.
+        """
+        if not ipv6_available():
+            return
+        rc, _ = await run_iptables(_IPV6, ["-L", TUN_IPV6_CHAIN, "-n"])
+        if rc != 0:
+            return
+        for _ in range(_MAX_JUMP_DELETES):
+            rc, _ = await run_iptables(_IPV6, ["-D", "OUTPUT", "-j", TUN_IPV6_CHAIN])
+            if rc != 0:
+                break
+        await run_iptables(_IPV6, ["-I", "OUTPUT", "1", "-j", TUN_IPV6_CHAIN])
+
+    async def _remove_dns_redirect(self) -> None:
+        """Remove XRAY_TUN_DNS jumps and chain from iptables nat/OUTPUT (idempotent)."""
+        for _ in range(_MAX_JUMP_DELETES):
+            rc, _ = await run_iptables(
+                _IPV4, ["-t", "nat", "-D", "OUTPUT", "-j", TUN_DNS_CHAIN]
+            )
+            if rc != 0:
+                break
+        await run_iptables(_IPV4, ["-t", "nat", "-F", TUN_DNS_CHAIN])
+        await run_iptables(_IPV4, ["-t", "nat", "-X", TUN_DNS_CHAIN])
+
+    async def _setup_dns_redirect(self) -> None:
+        """
+        Install XRAY_TUN_DNS in iptables nat/OUTPUT to DNAT private/CGNAT
+        port-53 DNS queries to TUN_DNS_TARGET:53, preventing same-subnet
+        home-router DNS from bypassing default dev xray0 via /24 LPM.
+
+        Gracefully skips if iptable_nat is unavailable (in-core DNS hijack and
+        XRAY_KILLSWITCH port-53 DROP provide defense-in-depth).
+        """
+        rc, err = await run_iptables(_IPV4, ["-t", "nat", "-F", TUN_DNS_CHAIN])
+        if is_iptables_unavailable(rc, err):
+            print(
+                "Xray Decky Plugin: iptables nat table unavailable; "
+                "skipping OS-level TUN DNS redirect"
+            )
+            return
+
+        await self._remove_dns_redirect()
+        await run_iptables(_IPV4, ["-t", "nat", "-N", TUN_DNS_CHAIN])
+        rc, err = await run_iptables(_IPV4, ["-t", "nat", "-F", TUN_DNS_CHAIN])
+        if rc != 0:
+            await self._remove_dns_redirect()
+            if not is_iptables_unavailable(rc, err):
+                print(f"Xray Decky Plugin: TUN DNS redirect setup warning: {err.strip()}")
+            return
+
+        rules: List[List[str]] = [
+            ["-t", "nat", "-A", TUN_DNS_CHAIN, "-o", "lo", "-j", "RETURN"],
+            [
+                "-t",
+                "nat",
+                "-A",
+                TUN_DNS_CHAIN,
+                "-m",
+                "mark",
+                "--mark",
+                PROXY_FWMARK_HEX,
+                "-j",
+                "RETURN",
+            ],
+        ]
+        dest = f"{TUN_DNS_TARGET}:53"
+        for cidr in PRIVATE_DNS_IPV4_CIDRS:
+            rules.append(
+                [
+                    "-t",
+                    "nat",
+                    "-A",
+                    TUN_DNS_CHAIN,
+                    "-d",
+                    cidr,
+                    "-p",
+                    "udp",
+                    "--dport",
+                    "53",
+                    "-j",
+                    "DNAT",
+                    "--to-destination",
+                    dest,
+                ]
+            )
+            rules.append(
+                [
+                    "-t",
+                    "nat",
+                    "-A",
+                    TUN_DNS_CHAIN,
+                    "-d",
+                    cidr,
+                    "-p",
+                    "tcp",
+                    "--dport",
+                    "53",
+                    "-j",
+                    "DNAT",
+                    "--to-destination",
+                    dest,
+                ]
+            )
+
+        for rule in rules:
+            rc, err = await run_iptables(_IPV4, rule)
+            if rc != 0:
+                await self._remove_dns_redirect()
+                if not is_iptables_unavailable(rc, err):
+                    print(
+                        f"Xray Decky Plugin: TUN DNS redirect rule warning: {err.strip()}"
+                    )
+                return
+
+        rc, err = await run_iptables(
+            _IPV4, ["-t", "nat", "-I", "OUTPUT", "1", "-j", TUN_DNS_CHAIN]
+        )
+        if rc != 0:
+            await self._remove_dns_redirect()
+            if not is_iptables_unavailable(rc, err):
+                print(f"Xray Decky Plugin: TUN DNS hook warning: {err.strip()}")
+
     async def setup_system_route(self) -> Dict[str, Any]:
         """
-        Add default route via xray0. Xray's proxy outbound must use sockopt.interface
-        to bind to the physical interface (wlan0) - that bypasses routing and avoids loop.
+        Add default route via xray0 (metric 50), install fail-closed IPv6
+        rejection (XRAY_TUN_IPV6_BLOCK), and install OS private-DNS DNAT
+        (XRAY_TUN_DNS).
 
         Uses ``ip route add`` (never ``replace``) so a docked Steam Deck's
         wired Ethernet default route at metric 100 is never overwritten.
@@ -233,29 +476,35 @@ class TUNManager:
                 "metric",
                 str(self.ROUTE_METRIC),
             )
-            if rc == 0:
-                self._route_added = True
-                return {"success": True}
+            if rc != 0:
+                err = stderr.decode("utf-8", errors="ignore").strip()
+                if "file exists" in err.lower():
+                    rc_show, out_show, _ = await self._run_ip(
+                        "route", "show", "default", "dev", dev
+                    )
+                    if rc_show != 0 or not out_show.strip():
+                        return {"success": False, "error": err or "ip route add failed"}
+                else:
+                    return {"success": False, "error": err or "ip route add failed"}
 
-            err = stderr.decode("utf-8", errors="ignore").strip()
-            if "file exists" in err.lower():
-                # Distinguish our own pre-existing xray0 route (idempotent OK)
-                # from another interface's metric-100 route (e.g. docked eth0).
-                rc_show, out_show, _ = await self._run_ip(
-                    "route", "show", "default", "dev", dev
-                )
-                if rc_show == 0 and out_show.strip():
-                    self._route_added = True
-                    return {"success": True}
-            return {"success": False, "error": err or "ip route add failed"}
+            v6_err = await self._setup_ipv6_block()
+            if v6_err is not None:
+                await self.remove_system_route()
+                return {
+                    "success": False,
+                    "error": f"TUN IPv6 block setup failed: {v6_err}",
+                }
+
+            await self._setup_dns_redirect()
+            self._route_added = True
+            return {"success": True}
         except Exception as e:
             return {"success": False, "error": str(e)}
 
     async def ensure_system_route(self) -> Dict[str, Any]:
         """
-        Re-add the default route via the TUN interface if it disappeared —
-        suspend/resume cycles and Wi-Fi roaming can drop it while xray-core
-        (and the interface it owns) keep running.
+        Verify and repair the TUN default route plus XRAY_TUN_IPV6_BLOCK /
+        XRAY_TUN_DNS after suspend/resume cycles or Wi-Fi roaming.
 
         Returns:
             {"success": bool, "restored": bool, "error": str | None}
@@ -265,7 +514,27 @@ class TUNManager:
                 "route", "show", "default", "dev", self.TUN_INTERFACE
             )
             if rc == 0 and out.strip():
-                return {"success": True, "restored": False}
+                restored = False
+                if ipv6_available():
+                    rc_v6, err_v6 = await run_iptables(
+                        _IPV6, ["-C", "OUTPUT", "-j", TUN_IPV6_CHAIN]
+                    )
+                    if rc_v6 != 0 and not is_iptables_unavailable(rc_v6, err_v6):
+                        v6_err = await self._setup_ipv6_block()
+                        if v6_err is not None:
+                            return {
+                                "success": False,
+                                "restored": False,
+                                "error": f"TUN IPv6 block repair failed: {v6_err}",
+                            }
+                        restored = True
+                rc_dns, err_dns = await run_iptables(
+                    _IPV4, ["-t", "nat", "-C", "OUTPUT", "-j", TUN_DNS_CHAIN]
+                )
+                if rc_dns != 0 and not is_iptables_unavailable(rc_dns, err_dns):
+                    await self._setup_dns_redirect()
+                    restored = True
+                return {"success": True, "restored": restored}
 
             result = await self.setup_system_route()
             return {
@@ -278,10 +547,12 @@ class TUNManager:
 
     async def remove_system_route(self) -> Dict[str, Any]:
         """
-        Remove default route via xray0 unconditionally (even after plugin
-        reload when ``_route_added`` is False) and clean up legacy fwmark rules.
+        Unconditionally remove XRAY_TUN_IPV6_BLOCK, XRAY_TUN_DNS, default route
+        via xray0, and legacy fwmark rules (even after plugin reload or crash).
         """
         try:
+            await self._remove_ipv6_block()
+            await self._remove_dns_redirect()
             for args in (
                 ("rule", "del", "fwmark", "0x206", "table", "100"),
                 ("route", "del", "default", "table", "100"),
@@ -298,7 +569,7 @@ class TUNManager:
         self, interface_name: Optional[str] = None
     ) -> Dict[str, Any]:
         """
-        Track TUN interface (xray-core creates it via config).
+        Track TUN interface (proxy core creates it via config).
 
         Args:
             interface_name: Name for TUN interface (default: xray0)
@@ -318,14 +589,12 @@ class TUNManager:
 
     async def cleanup_tun_interface(self) -> Dict[str, Any]:
         """
-        Cleanup TUN interface (xray-core handles this, but we track state).
+        Cleanup TUN interface (proxy core handles this, but we track state).
 
         Returns:
             Dictionary with cleanup result
         """
         try:
-            # xray-core will cleanup TUN interface when stopped
-            # We just clear our tracking
             self.tun_interface = None
             return {"success": True}
         except Exception as e:

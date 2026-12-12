@@ -230,3 +230,12 @@ def test_setup_decky_restart_rejects_unsafe_plugin_dir():
         )
         assert res.returncode != 0, f"expected rejection for {bad!r}"
         assert "unsafe" in res.stderr.lower()
+
+
+def test_recover_script_cleans_all_firewall_chains():
+    content = (REPO_ROOT / "defaults" / "recover.sh").read_text(encoding="utf-8")
+    assert "XRAY_KILLSWITCH" in content
+    assert "XRAY_TUN_IPV6_BLOCK" in content
+    assert "XRAY_TUN_DNS" in content
+    assert "-t nat" in content
+
