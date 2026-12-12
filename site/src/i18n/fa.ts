@@ -19,6 +19,8 @@ export const fa = {
 
   nav: {
     ariaLabel: 'ناوبری اصلی',
+    skipToContent: 'پرش به محتوا',
+    langAriaLabel: 'زبان',
     features: 'امکانات',
     panel: 'پنل مدیریت',
     install: 'نصب',
@@ -39,8 +41,8 @@ export const fa = {
     ctaGithub: 'مشاهده در GitHub',
     statsAriaLabel: 'آمار پروژه',
     stats: [
-      { countup: 6, label: 'پروتکل پشتیبانی‌شده' },
-      { countup: 199, label: 'تست بک‌اند' },
+      { countup: 7, label: 'پروتکل پشتیبانی‌شده' },
+      { countup: 385, label: 'تست بک‌اند' },
       { value: 'EN·RU', label: 'دو زبان' },
       { value: 'MIT', label: 'مجوز' },
     ],
@@ -48,9 +50,16 @@ export const fa = {
     demo: {
       deckStatus: 'قطع شده',
       enableConnection: 'فعال‌سازی اتصال',
+      killSwitch: 'کیل سوییچ',
       phonePill: 'آفلاین',
       phoneStatus: 'قطع شده',
       phoneSub: 'پروکسی غیرفعال است',
+      connectingStatus: 'در حال اتصال…',
+      connectingPill: 'اتصال',
+      connectingSub: 'راه‌اندازی xray-core',
+      connectedStatus: 'متصل',
+      connectedPill: 'متصل',
+      connectedSub: 'ترافیک از طریق پروکسی مسیریابی می‌شود',
     },
     demoCaption: 'دسترسی سریع روی Deck · پنل مدیریت روی گوشی — اتصال با یک ضربه',
   },
@@ -65,7 +74,7 @@ export const fa = {
   features: [
     {
       title: 'وارد کردن با یک بار پیست',
-      html: 'هر لینک <code>vless://</code>، <code>vmess://</code>، <code>trojan://</code>، <code>ss://</code>، <code>hysteria2://</code> یا <code>tuic://</code>، یک URL اشتراک، محتوای base64 آن — یا کل یک پیکربندی JSON از sing-box را پیست کنید.',
+      html: 'هر لینک <code>vless://</code>، <code>vmess://</code>، <code>trojan://</code>، <code>ss://</code>، <code>socks://</code>، <code>hysteria2://</code> یا <code>tuic://</code>، یک URL اشتراک، محتوای base64 آن — یا کل یک پیکربندی JSON از sing-box را پیست کنید.',
     },
     {
       title: 'اشتراک‌ها و فهرست سرورها',
@@ -93,7 +102,7 @@ export const fa = {
     },
     {
       title: 'پایدار از پایه',
-      html: 'سرپرست فرایند هسته‌ای که کرش کرده را در چند ثانیه دوباره راه‌اندازی می‌کند، مسیرها پس از خواب سیستم ترمیم می‌شوند، نسخه‌ها پین شده‌اند — و همه این‌ها با ۱۹۹ تست بک‌اند پوشش داده شده‌اند.',
+      html: 'سرپرست فرایند هسته‌ای که کرش کرده را در چند ثانیه دوباره راه‌اندازی می‌کند، مسیرها پس از خواب سیستم ترمیم می‌شوند، نسخه‌ها پین شده‌اند — و همه این‌ها با ۳۸۵ تست بک‌اند پوشش داده شده‌اند.',
     },
   ],
 
@@ -181,11 +190,11 @@ export const fa = {
     },
     {
       q: 'حالت TUN کار نمی‌کند',
-      html: '<ul><li>مطمئن شوید افزونه دسترسی‌های لازم را دارد (به INSTALLATION.md در ریپازیتوری مراجعه کنید)</li><li>پس از هر به‌روزرسانی سیستم، TUN را دوباره خاموش و روشن کنید — به‌روزرسانی‌های SteamOS می‌توانند دسترسی‌ها را پاک کنند</li></ul>',
+      html: '<ul><li>افزونهٔ Xray Decky دسترسی root را به‌صورت خودکار از طریق Decky Loader دریافت می‌کند و نیازی به پیکربندی دستی sudoers نیست</li><li>اگر پس از به‌روزرسانی SteamOS نبود دسترسی گزارش شد، Decky Loader را ری‌استارت کنید (<code>sudo systemctl restart plugin_loader</code>) و دوباره TUN را فعال کنید</li></ul>',
     },
     {
       q: 'کیل سوییچ جلوی ترافیک را گرفته است',
-      html: '<ul><li>پروکسی را دوباره وصل کنید — کیل سوییچ به‌طور خودکار آزاد می‌شود</li><li>یا در افزونه/پنل مدیریت روی <b>Unblock traffic</b> بزنید</li><li>در بدترین حالت: <code>defaults/recover.sh</code> همراه افزونه ارائه می‌شود و شبکه را بدون قید و شرط بازیابی می‌کند</li></ul>',
+      html: '<ul><li>پروکسی را دوباره وصل کنید — کیل سوییچ به‌طور خودکار آزاد می‌شود</li><li>یا در افزونه/پنل مدیریت روی <b>Unblock traffic</b> بزنید</li><li>در بدترین حالت، دستور <code>sudo bash ~/homebrew/plugins/xray-decky/recover.sh</code> را اجرا کنید تا شبکه بدون قید و شرط بازیابی شود</li></ul>',
     },
     {
       q: 'پنل مدیریت از گوشی باز نمی‌شود',
@@ -193,7 +202,7 @@ export const fa = {
     },
     {
       q: 'باینری xray-core یافت نشد',
-      html: '<ul><li>افزونه در اجرای بعدی به‌طور خودکار هسته پین‌شده خود را دوباره دانلود می‌کند</li><li>آفلاین هستید؟ از <a href="https://github.com/XTLS/Xray-core/releases" target="_blank" rel="noopener">صفحه انتشارهای Xray-core</a> دانلود کرده و در <code>backend/out/</code> قرار دهید</li></ul>',
+      html: '<ul><li>افزونه در اجرای بعدی به‌طور خودکار هسته پین‌شده خود را دوباره دانلود می‌کند</li><li>آفلاین هستید؟ از <a href="https://github.com/XTLS/Xray-core/releases" target="_blank" rel="noopener">صفحه انتشارهای Xray-core</a> دانلود کرده و فایل‌های <code>xray-core</code>، <code>geoip.dat</code> و <code>geosite.dat</code> را در <code>~/homebrew/data/xray-decky/bin/</code> (یا <code>~/homebrew/plugins/xray-decky/bin/</code>) قرار دهید</li></ul>',
     },
     {
       q: 'آیا Steam Deck از VPN پشتیبانی می‌کند؟',
@@ -213,9 +222,6 @@ export const fa = {
     title: 'حمایت از پروژه',
     intro:
       'Xray Decky رایگان و متن‌باز است و در اوقات فراغت توسعه داده می‌شود. اگر به کارتان آمد، با یک کمک مالی رمزارزی به ادامه توسعه آن کمک کنید. همه آدرس‌های زیر متعلق به توسعه‌دهنده پروژه است.',
-    assetHeader: 'رمزارز',
-    networkHeader: 'شبکه',
-    addressHeader: 'آدرس',
     copy: 'کپی',
     copied: 'کپی شد',
   },
@@ -242,7 +248,7 @@ export const fa = {
     prereqHtml: [
       'یک Steam Deck (هر مدلی)',
       '<a href="https://wiki.deckbrew.xyz/" target="_blank" rel="noopener">Decky Loader</a> نصب‌شده',
-      'یک لینک اشتراک‌گذاری سرور یا اشتراک — <code>vless://</code>، <code>vmess://</code>، <code>trojan://</code>، <code>ss://</code>، <code>hysteria2://</code>، <code>tuic://</code> یا یک URL اشتراک',
+      'یک لینک اشتراک‌گذاری سرور یا اشتراک — <code>vless://</code>، <code>vmess://</code>، <code>trojan://</code>، <code>ss://</code>، <code>socks://</code>، <code>hysteria2://</code>، <code>tuic://</code> یا یک URL اشتراک',
     ],
     stepsTitle: 'پنج گام تا یک VPN کارآمد',
     stepsHtml: [
@@ -253,6 +259,6 @@ export const fa = {
       '<b>اتصال و تأیید</b> — کلید اتصال را بزنید و سرعت زنده را در کارت تماشا کنید؛ یک صفحه فروشگاه با محدودیت جغرافیایی یا یک سایت نمایش IP را در مرورگر Deck باز کنید تا از IP خروجی جدید مطمئن شوید.',
     ],
     troubleshootingTitle: 'چیزی درست کار نمی‌کند؟',
-    troubleshootingHtml: `به <a href="${landingFaqHref}">FAQ رفع اشکال</a> در صفحه اصلی سر بزنید — شکست اتصال، حالت TUN، کیل سوییچ و دسترسی به پنل مدیریت را پوشش می‌دهد. در بدترین حالت، <code>defaults/recover.sh</code> همراه افزونه ارائه می‌شود و شبکه را بدون قید و شرط بازیابی می‌کند.`,
+    troubleshootingHtml: `به <a href="${landingFaqHref}">FAQ رفع اشکال</a> در صفحه اصلی سر بزنید — شکست اتصال، حالت TUN، کیل سوییچ و دسترسی به پنل مدیریت را پوشش می‌دهد. در بدترین حالت، دستور <code>sudo bash ~/homebrew/plugins/xray-decky/recover.sh</code> را اجرا کنید تا شبکه بدون قید و شرط بازیابی شود.`,
   },
 } satisfies Dict;

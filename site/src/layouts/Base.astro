@@ -1,7 +1,7 @@
 ---
 import type { Dict } from '../i18n/types';
 import { withBase, absoluteUrl } from '../lib/urls';
-import { localePrefixes, hreflangCodes, type Locale } from '../i18n/locales';
+import { LOCALES, localePrefixes, hreflangCodes, ogLocales, type Locale } from '../i18n/locales';
 import JsonLd from '../components/JsonLd.astro';
 import LangSwitcher from '../components/LangSwitcher.astro';
 import '../styles/main.css';
@@ -12,16 +12,15 @@ interface Props {
   /**
    * Route slug relative to each locale's root, e.g. '' for the home page,
    * 'changelog.html' for /changelog.html, 'vpn-on-steam-deck.html' for the
-   * (future) guide. Used to build this page's canonical URL and — when
+   * guide. Used to build this page's canonical URL and — when
    * `hasVariants` is true — the hreflang alternates for every locale.
    */
   path: string;
   /**
    * Whether a translated copy of this exact `path` exists under every
-   * locale prefix. Landing (and the future guide) are translated into all
-   * 5 locales; the changelog is EN-only for now, so it passes `false` to
-   * get a canonical link with no hreflang alternates — alternates would
-   * otherwise point at locale variants that don't exist (404).
+   * locale prefix. Landing and guide are translated into all 5 locales;
+   * the changelog is EN-only, so it passes `false` to get a canonical link
+   * with no hreflang alternates.
    */
   hasVariants?: boolean;
 }
@@ -29,25 +28,15 @@ interface Props {
 const { t, locale, path, hasVariants = true } = Astro.props;
 
 const isHome = path === '';
-// Every non-EN locale lives under its own /<locale>/ prefix (routing.prefixDefaultLocale
-// is false in astro.config.mjs, so EN alone stays unprefixed at the site root).
 const localePrefix = localePrefixes[locale];
-/** This locale's home page: '/xray-decky/' for en, '/xray-decky/ru/' for ru, etc. */
 const homeHref = withBase(localePrefix);
-/** Section anchors must point at the home page when we're not already on it. */
 const navHome = (hash: string) => (isHome ? hash : `${homeHref}${hash}`);
 
-/** This page's own URL — used for both <link rel="canonical"> and og:url. */
 const canonical = absoluteUrl(`${localePrefix}${path}`);
-/**
- * The EN landing page's URL, used as the JSON-LD SoftwareApplication's
- * identity regardless of which locale's landing page renders it (see
- * JsonLd.astro).
- */
 const enLandingCanonical = absoluteUrl(localePrefixes.en);
-const ogLocale = hreflangCodes[locale];
+const ogLocale = ogLocales[locale];
+const ogAlternateLocales = LOCALES.filter((loc) => loc !== locale);
 const ogImage = absoluteUrl('assets/hero-banner-800w.png');
-/** Farsi is the only RTL locale in LOCALES; everything else reads left-to-right. */
 const dir = locale === 'fa' ? 'rtl' : 'ltr';
 ---
 
@@ -57,17 +46,16 @@ const dir = locale === 'fa' ? 'rtl' : 'ltr';
     <meta name="viewport" content="width=device-width, initial-scale=1" />
     <meta name="description" content={t.seo.description} />
     <title>{t.seo.title}</title>
+    <link rel="icon" type="image/png" href={withBase('assets/icon-gradient-512.png')} />
     <link rel="canonical" href={canonical} />
+    <script is:inline>document.documentElement.classList.add('js');</script>
 
     {/* Search-console ownership proofs; must stay on the property root page. */}
     <meta name="google-site-verification" content="7VdDcVaYT4Rf-1aCJpn3NNqjWtsx5ViAqhnNq_ZmRLo" />
     <meta name="yandex-verification" content="0a1eee8884cc32e2" />
 
     {
-      // Written out per-locale (rather than looped with .map()) so each
-      // <link> lands on its own line in the built HTML — a .map() result
-      // renders its items back-to-back with no newline between them, which
-      // would bury all 5 alternates + x-default on a single line.
+      // Written out per-locale so each <link> lands on its own line in built HTML.
       hasVariants && (
         <>
           <link rel="alternate" hreflang={hreflangCodes.en} href={absoluteUrl(`${localePrefixes.en}${path}`)} />
@@ -80,17 +68,29 @@ const dir = locale === 'fa' ? 'rtl' : 'ltr';
       )
     }
 
+    <meta property="og:site_name" content="Xray Decky" />
     <meta property="og:title" content={t.seo.title} />
     <meta property="og:description" content={t.seo.description} />
     <meta property="og:type" content="website" />
     <meta property="og:url" content={canonical} />
     <meta property="og:image" content={ogImage} />
     <meta property="og:locale" content={ogLocale} />
+    {
+      hasVariants && (
+        <>
+          <meta property="og:locale:alternate" content={ogLocales[ogAlternateLocales[0]]} />
+          <meta property="og:locale:alternate" content={ogLocales[ogAlternateLocales[1]]} />
+          <meta property="og:locale:alternate" content={ogLocales[ogAlternateLocales[2]]} />
+          <meta property="og:locale:alternate" content={ogLocales[ogAlternateLocales[3]]} />
+        </>
+      )
+    }
     <meta name="twitter:card" content="summary_large_image" />
 
     {isHome && <JsonLd t={t} canonical={enLandingCanonical} />}
   </head>
   <body>
+    <a class="skip-link" href="#main-content">{t.nav.skipToContent}</a>
     <!-- Navigation -->
     <nav class="site-nav" id="site-nav" aria-label={t.nav.ariaLabel}>
       <div class="nav-inner">
@@ -121,7 +121,7 @@ const dir = locale === 'fa' ? 'rtl' : 'ltr';
             >
           </li>
           <li class="nav-lang-item">
-            <LangSwitcher locale={locale} path={path} hasVariants={hasVariants} />
+            <LangSwitcher locale={locale} path={path} hasVariants={hasVariants} ariaLabel={t.nav.langAriaLabel} />
           </li>
         </ul>
       </div>

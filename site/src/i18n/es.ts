@@ -19,6 +19,8 @@ export const es = {
 
   nav: {
     ariaLabel: 'Navegación principal',
+    skipToContent: 'Saltar al contenido',
+    langAriaLabel: 'Idioma',
     features: 'Características',
     panel: 'Panel de administración',
     install: 'Instalación',
@@ -39,8 +41,8 @@ export const es = {
     ctaGithub: 'Ver en GitHub',
     statsAriaLabel: 'Datos del proyecto',
     stats: [
-      { countup: 6, label: 'protocolos compatibles' },
-      { countup: 199, label: 'pruebas de backend' },
+      { countup: 7, label: 'protocolos compatibles' },
+      { countup: 385, label: 'pruebas de backend' },
       { value: 'EN·RU', label: 'dos idiomas' },
       { value: 'MIT', label: 'licencia' },
     ],
@@ -48,9 +50,16 @@ export const es = {
     demo: {
       deckStatus: 'Desconectado',
       enableConnection: 'Activar conexión',
+      killSwitch: 'Kill switch',
       phonePill: 'DESCONECTADO',
       phoneStatus: 'Desconectado',
       phoneSub: 'El proxy está inactivo',
+      connectingStatus: 'Conectando…',
+      connectingPill: 'CONECTANDO',
+      connectingSub: 'Iniciando xray-core',
+      connectedStatus: 'Conectado',
+      connectedPill: 'CONECTADO',
+      connectedSub: 'El tráfico pasa por el proxy',
     },
     demoCaption: 'Acceso rápido en el Deck · panel de administración en tu teléfono — conecta con un toque',
   },
@@ -65,7 +74,7 @@ export const es = {
   features: [
     {
       title: 'Importación con un solo pegado',
-      html: 'Pega cualquier enlace <code>vless://</code>, <code>vmess://</code>, <code>trojan://</code>, <code>ss://</code>, <code>hysteria2://</code> o <code>tuic://</code>, una URL de suscripción, su contenido en base64 — o una configuración JSON completa de sing-box.',
+      html: 'Pega cualquier enlace <code>vless://</code>, <code>vmess://</code>, <code>trojan://</code>, <code>ss://</code>, <code>socks://</code>, <code>hysteria2://</code> o <code>tuic://</code>, una URL de suscripción, su contenido en base64 — o una configuración JSON completa de sing-box.',
     },
     {
       title: 'Suscripciones y lista de servidores',
@@ -93,7 +102,7 @@ export const es = {
     },
     {
       title: 'Resiliente por diseño',
-      html: 'El supervisor de procesos reinicia un núcleo caído en segundos, las rutas se reparan tras la suspensión, las versiones están fijadas — y todo está cubierto por 199 pruebas de backend.',
+      html: 'El supervisor de procesos reinicia un núcleo caído en segundos, las rutas se reparan tras la suspensión, las versiones están fijadas — y todo está cubierto por 385 pruebas de backend.',
     },
   ],
 
@@ -181,11 +190,11 @@ export const es = {
     },
     {
       q: 'El modo TUN no funciona',
-      html: '<ul><li>Asegúrate de que el plugin tiene los privilegios necesarios (consulta el INSTALLATION.md del repositorio)</li><li>Vuelve a activar TUN después de una actualización del sistema — las actualizaciones de SteamOS pueden borrar los permisos</li></ul>',
+      html: '<ul><li>Xray Decky solicita privilegios root automáticamente a través de Decky Loader — no hace falta configurar sudoers manualmente</li><li>Si tras una actualización de SteamOS faltan privilegios, reinicia Decky Loader (<code>sudo systemctl restart plugin_loader</code>) y vuelve a activar TUN</li></ul>',
     },
     {
       q: 'El kill switch está bloqueando el tráfico',
-      html: '<ul><li>Reconecta el proxy — el kill switch se libera automáticamente</li><li>O pulsa <b>Unblock traffic</b> en el plugin o el panel de administración</li><li>En el peor de los casos: <code>defaults/recover.sh</code> se incluye con el plugin y restaura la red incondicionalmente</li></ul>',
+      html: '<ul><li>Reconecta el proxy — el kill switch se libera automáticamente</li><li>O pulsa <b>Unblock traffic</b> en el plugin o el panel de administración</li><li>En el peor de los casos, ejecuta <code>sudo bash ~/homebrew/plugins/xray-decky/recover.sh</code> para restaurar la red incondicionalmente</li></ul>',
     },
     {
       q: 'No puedo abrir el panel de administración desde mi teléfono',
@@ -193,7 +202,7 @@ export const es = {
     },
     {
       q: 'Falta el binario de xray-core',
-      html: '<ul><li>El plugin vuelve a descargar automáticamente su núcleo fijado en el siguiente inicio</li><li>¿Sin conexión? Descárgalo desde las <a href="https://github.com/XTLS/Xray-core/releases" target="_blank" rel="noopener">versiones de Xray-core</a> y colócalo en <code>backend/out/</code></li></ul>',
+      html: '<ul><li>El plugin vuelve a descargar automáticamente su núcleo fijado en el siguiente inicio</li><li>¿Sin conexión? Descárgalo desde las <a href="https://github.com/XTLS/Xray-core/releases" target="_blank" rel="noopener">versiones de Xray-core</a> y coloca <code>xray-core</code>, <code>geoip.dat</code> y <code>geosite.dat</code> en <code>~/homebrew/data/xray-decky/bin/</code> (o <code>~/homebrew/plugins/xray-decky/bin/</code>)</li></ul>',
     },
     {
       q: '¿La Steam Deck admite una VPN?',
@@ -213,9 +222,6 @@ export const es = {
     title: 'Apoya el proyecto',
     intro:
       'Xray Decky es gratuito y de código abierto, desarrollado en el tiempo libre del autor. Si te salvó la partida, una donación en cripto ayuda a mantenerlo. Todas las direcciones siguientes pertenecen al desarrollador.',
-    assetHeader: 'Moneda',
-    networkHeader: 'Red',
-    addressHeader: 'Dirección',
     copy: 'Copiar',
     copied: 'Copiado',
   },
@@ -242,7 +248,7 @@ export const es = {
     prereqHtml: [
       'Una Steam Deck (cualquier modelo)',
       '<a href="https://wiki.deckbrew.xyz/" target="_blank" rel="noopener">Decky Loader</a> instalado',
-      'Un enlace de servidor para compartir o una suscripción — <code>vless://</code>, <code>vmess://</code>, <code>trojan://</code>, <code>ss://</code>, <code>hysteria2://</code>, <code>tuic://</code> o una URL de suscripción',
+      'Un enlace de servidor para compartir o una suscripción — <code>vless://</code>, <code>vmess://</code>, <code>trojan://</code>, <code>ss://</code>, <code>socks://</code>, <code>hysteria2://</code>, <code>tuic://</code> o una URL de suscripción',
     ],
     stepsTitle: 'Cinco pasos para una VPN funcional',
     stepsHtml: [
@@ -253,6 +259,6 @@ export const es = {
       '<b>Conecta y verifica</b> — activa el interruptor de conexión y observa la velocidad en vivo en la tarjeta; abre cualquier página de tienda con restricción geográfica o un sitio de «cuál es mi IP» en el navegador del Deck para confirmar la nueva IP de salida.',
     ],
     troubleshootingTitle: '¿Algo no funciona?',
-    troubleshootingHtml: `Consulta las <a href="${landingFaqHref}">preguntas frecuentes de solución de problemas</a> en la página de inicio — cubre fallos de conexión, el modo TUN, el kill switch y el acceso al panel de administración. En el peor de los casos, <code>defaults/recover.sh</code> se incluye con el plugin y restaura la red incondicionalmente.`,
+    troubleshootingHtml: `Consulta las <a href="${landingFaqHref}">preguntas frecuentes de solución de problemas</a> en la página de inicio — cubre fallos de conexión, el modo TUN, el kill switch y el acceso al panel de administración. En el peor de los casos, ejecuta <code>sudo bash ~/homebrew/plugins/xray-decky/recover.sh</code> para restaurar la red incondicionalmente.`,
   },
 } satisfies Dict;

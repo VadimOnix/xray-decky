@@ -37,3 +37,12 @@ export const hreflangCodes: Record<Locale, string> = {
   fa: 'fa',
   es: 'es',
 };
+
+/** Open Graph locale tags (language_TERRITORY format per OGP spec). */
+export const ogLocales: Record<Locale, string> = {
+  en: 'en_US',
+  ru: 'ru_RU',
+  zh: 'zh_CN',
+  fa: 'fa_IR',
+  es: 'es_ES',
+};
