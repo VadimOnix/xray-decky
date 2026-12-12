@@ -35,6 +35,34 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- Paused Quick Access Menu traffic-stats polling whenever the panel is closed
+  (eliminating background `xray api statsquery` subprocess spawns during
+  gameplay), serialized backend stats queries with a 1.5 s TTL cache and
+  timeout reaping, and replaced subprocess TUN privilege probes with a cached,
+  zero-subprocess Linux `CAP_NET_ADMIN` check and `/sys/class/net` interface
+  wait.
+- Kept docked Ethernet routes safe when adding the TUN default route (checking
+  `ip route show default dev xray0` on `File exists` instead of overwriting),
+  always attempted route removal on teardown even after plugin reload, and
+  bounded all `ip` command timeouts with process reaping.
+- Made plugin startup non-blocking by downloading `xray-core` in a background
+  task while starting the embedded HTTPS server immediately, batched latency
+  ping results into a single settings commit, cached the verifying SSL context,
+  parallelized GitHub update checks, and offloaded blocking cert/LAN-IP probes
+  to worker threads.
+- Fixed Quick Access Menu UI and polling bugs: sequential `setTimeout` polling
+  with shallow-equal updates, React StrictMode mount-ref reset, transient RPC
+  error guards in config/QR/admin panels, removed the global `window`
+  `ArrowLeft`/`ArrowRight` hijack, wired `refreshKey` to `ServerPicker` and
+  `tunInterface` to `TUNModeToggle`, fixed `Connecting…`/`Disconnecting…` and
+  `0s` uptime labels, added QR quiet zones (`marginSize={4}`), and hid
+  unreachable localhost QR codes when LAN access is off.
+- Fixed the web admin panel's `401` infinite re-poll loop (which could trigger
+  a `429` lockout), paused polling when the browser tab is hidden, added
+  `AbortController` request timeouts, replaced invalid nested `<button>`
+  elements in the server list with sibling buttons and `aria-current`, hardened
+  token-form `429`/network error handling, and guarded `localStorage`/
+  `sessionStorage` access for restricted browsers.
 - Continuously drain xray-core and sing-box stdout/stderr pipes into bounded
   ring buffers so long-running proxy sessions cannot deadlock after 64 KiB of
   core logs, and remove temporary config files on failed core starts.
