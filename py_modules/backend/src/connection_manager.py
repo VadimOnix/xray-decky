@@ -128,18 +128,31 @@ def load_connection_state_from_settings(settings: "SettingsManager") -> None:
     """
     Load connection state from SettingsManager on plugin startup.
 
+    Transient live states (``connected`` / ``connecting``) cannot survive a
+    backend startup because no core process carries over, so they are reset to
+    ``disconnected`` and persisted immediately. ``blocked`` is loaded as-is so
+    ``Plugin._main`` can reconcile it against the kernel firewall chain.
+
     Args:
         settings: SettingsManager instance
     """
     try:
         saved_state = settings.getSetting("connectionState", {})
-        status_str = saved_state.get("status", "disconnected")
+        status_str = (
+            saved_state.get("status", "disconnected")
+            if isinstance(saved_state, dict)
+            else "disconnected"
+        )
+
+        if status_str in ("connected", "connecting"):
+            _connection_state.status = ConnectionStatus.DISCONNECTED
+            settings.setSetting("connectionState", {"status": "disconnected"})
+            settings.commit()
+            return
 
         # Map string status to enum
         status_map = {
             "disconnected": ConnectionStatus.DISCONNECTED,
-            "connecting": ConnectionStatus.CONNECTING,
-            "connected": ConnectionStatus.CONNECTED,
             "error": ConnectionStatus.ERROR,
             "blocked": ConnectionStatus.BLOCKED,
         }
@@ -149,7 +162,6 @@ def load_connection_state_from_settings(settings: "SettingsManager") -> None:
         )
 
         # Note: Process ID and config path are not persisted (recreated on restart)
-        # Only status is persisted for UI restoration
     except Exception as e:
         print(f"Warning: Failed to load connection state from settings: {e}")
         # Default to disconnected on error

@@ -107,12 +107,16 @@ from backend.src.kill_switch import KillSwitch
 from backend.src.system_proxy import SystemProxyManager
 from backend.src.import_server import create_import_app
 from backend.src.admin_api import (
+    RateLimiter,
     admin_bind_host,
     ensure_admin_token,
+    ensure_import_token,
     lan_access_enabled,
     register_admin_routes,
+    rotate_import_token,
     save_lan_access,
 )
+from backend.src.core_process import purge_stale_configs
 from backend.src.supervisor import XraySupervisor
 from backend.src.profile_store import ProfileStore
 from backend.src.latency import test_profiles
@@ -200,6 +204,35 @@ class Plugin:
     Methods are async and return dictionaries with success/error information.
     """
 
+    def _get_lock(self, attr: str) -> asyncio.Lock:
+        """Lazily allocate an asyncio.Lock bound to the current event loop."""
+        loop = asyncio.get_running_loop()
+        cached = getattr(self, attr, None)
+        if cached is not None and cached[0] is loop:
+            return cached[1]
+        lock = asyncio.Lock()
+        setattr(self, attr, (loop, lock))
+        return lock
+
+    def _get_connection_lock(self) -> asyncio.Lock:
+        return self._get_lock("_connection_lock_entry")
+
+    def _get_binary_lock(self) -> asyncio.Lock:
+        return self._get_lock("_binary_lock_entry")
+
+    def _get_lan_lock(self) -> asyncio.Lock:
+        return self._get_lock("_lan_lock_entry")
+
+    async def _cancel_task_attr(self, attr: str) -> None:
+        task = getattr(self, attr, None)
+        setattr(self, attr, None)
+        if task is not None and not task.done():
+            task.cancel()
+            try:
+                await task
+            except (asyncio.CancelledError, Exception):
+                pass
+
     async def _main(self):
         """
         Long-running code that executes for the plugin's lifetime.
@@ -207,15 +240,41 @@ class Plugin:
         """
         print("Xray Decky Plugin: Backend initialized")
         self._supervisor: Optional[XraySupervisor] = None
+        self._connect_in_progress: bool = False
+        self._pending_binary_task: Optional[asyncio.Task] = None
+        self._xray_ensure_task: Optional[asyncio.Task] = None
+        self._connect_generation: int = 0
+
+        # Remove leftover generated core configs from any prior crash/SIGKILL.
+        purge_stale_configs()
+
+        # Load and reconcile persisted connection state against reality.
+        from backend.src.connection_manager import load_connection_state_from_settings
+
+        load_connection_state_from_settings(settings)
+        connection_state = get_connection_state()
+        kill_switch_pref = settings.getSetting("killSwitch", {})
+        if (
+            connection_state.status == ConnectionStatus.BLOCKED
+            or kill_switch_pref.get("isActive", False)
+        ):
+            if await kill_switch.is_chain_hooked():
+                connection_state.set_blocked()
+                kill_switch.is_active = True
+            else:
+                if connection_state.status == ConnectionStatus.BLOCKED:
+                    connection_state.set_disconnected()
+                    settings.setSetting(
+                        "connectionState", {"status": "disconnected"}
+                    )
+                if kill_switch_pref.get("isActive", False):
+                    kill_switch_pref["isActive"] = False
+                    settings.setSetting("killSwitch", kill_switch_pref)
+                settings.commit()
 
         # Ensure the xray-core binary is present. On SteamOS the plugin's bin/
         # can be wiped on reboot/system update, so re-download it if missing.
         await self._ensure_xray_binary()
-
-        # Load connection state from settings
-        from backend.src.connection_manager import load_connection_state_from_settings
-
-        load_connection_state_from_settings(settings)
 
         # Start import HTTPS server (TLS self-signed cert so Paste works from any device).
         await self._start_import_server()
@@ -281,10 +340,15 @@ class Plugin:
                 if try_port > 65535:
                     break
                 try:
+                    shared_limiter = RateLimiter()
                     import_app = create_import_app(
-                        settings, static_dir, on_vless_saved=_notify_vless_saved
+                        settings,
+                        static_dir,
+                        on_vless_saved=_notify_vless_saved,
+                        get_import_token=lambda: ensure_import_token(settings),
+                        rate_limiter=shared_limiter,
                     )
-                    # Admin panel shares the same app (port + TLS cert).
+                    # Admin panel shares the same app (port + TLS cert + rate limiter).
                     register_admin_routes(
                         import_app,
                         settings=settings,
@@ -311,6 +375,7 @@ class Plugin:
                             "export_profiles": self.export_profiles,
                         },
                         token=ensure_admin_token(settings),
+                        rate_limiter=shared_limiter,
                     )
                     runner = web.AppRunner(import_app)
                     await runner.setup()
@@ -391,217 +456,192 @@ class Plugin:
     async def _ensure_xray_binary(self) -> Dict[str, Any]:
         """
         Ensure the xray-core binary (and geo data files) exist, downloading them
-        if missing. Runs the blocking download in a thread so the event loop is
-        not stalled. Never raises: a failed download is logged and the existing
-        BINARY_NOT_FOUND error path handles a missing binary when the user
-        actually tries to connect.
+        if missing. Serialized under _binary_lock (never _connection_lock).
         """
-        try:
-            from backend.src.xray_downloader import ensure_xray_binary
+        async with self._get_binary_lock():
+            try:
+                from backend.src.xray_downloader import ensure_xray_binary
 
-            binary_path = Path(xray_manager.xray_binary_path)
-            loop = asyncio.get_running_loop()
-            result = await loop.run_in_executor(
-                None, ensure_xray_binary, binary_path
-            )
+                binary_path = Path(xray_manager.xray_binary_path)
+                loop = asyncio.get_running_loop()
+                result = await loop.run_in_executor(
+                    None, ensure_xray_binary, binary_path
+                )
 
-            if result.get("success"):
-                # Re-point the manager at the actual binary location, which may
-                # have moved to the persistent download dir.
-                new_path = result.get("path")
-                if new_path:
-                    xray_manager.xray_binary_path = new_path
-                if result.get("alreadyPresent"):
-                    print(
-                        f"Xray Decky Plugin: xray-core present at {xray_manager.xray_binary_path}"
-                    )
+                if result.get("success"):
+                    # Re-point the manager at the actual binary location, which may
+                    # have moved to the persistent download dir.
+                    new_path = result.get("path")
+                    if new_path:
+                        xray_manager.xray_binary_path = new_path
+                    if result.get("alreadyPresent"):
+                        print(
+                            f"Xray Decky Plugin: xray-core present at {xray_manager.xray_binary_path}"
+                        )
+                    else:
+                        print(
+                            f"Xray Decky Plugin: Downloaded xray-core {result.get('version')} "
+                            f"to {xray_manager.xray_binary_path}"
+                        )
                 else:
                     print(
-                        f"Xray Decky Plugin: Downloaded xray-core {result.get('version')} "
-                        f"to {xray_manager.xray_binary_path}"
+                        f"Xray Decky Plugin: xray-core not available: {result.get('error')}"
                     )
-            else:
-                print(
-                    f"Xray Decky Plugin: xray-core not available: {result.get('error')}"
-                )
-            return result
-        except Exception as e:
-            print(f"Xray Decky Plugin: Failed to ensure xray-core binary: {e}")
-            return {
-                "success": False,
-                "error": str(e),
-                "errorCode": "ENSURE_BINARY_ERROR",
-            }
+                return result
+            except Exception as e:
+                print(f"Xray Decky Plugin: Failed to ensure xray-core binary: {e}")
+                return {
+                    "success": False,
+                    "error": str(e),
+                    "errorCode": "ENSURE_BINARY_ERROR",
+                }
 
     async def redownload_xray_binary(self) -> Dict[str, Any]:
         """
         Force a (re)download of the xray-core binary into the persistent runtime
         directory, even if a copy already exists. Useful for manual recovery.
         """
-        try:
-            from backend.src.xray_downloader import download_xray
+        async with self._get_binary_lock():
+            try:
+                from backend.src.xray_downloader import download_xray
 
-            target_dir = _persistent_xray_dir(PLUGIN_DIR)
-            loop = asyncio.get_running_loop()
-            result = await loop.run_in_executor(None, download_xray, target_dir)
-            if result.get("success") and result.get("path"):
-                xray_manager.xray_binary_path = result["path"]
-                print(
-                    f"Xray Decky Plugin: Re-downloaded xray-core {result.get('version')} "
-                    f"to {xray_manager.xray_binary_path}"
-                )
-            return result
-        except Exception as e:
-            return {
-                "success": False,
-                "error": str(e),
-                "errorCode": "ENSURE_BINARY_ERROR",
-            }
+                target_dir = _persistent_xray_dir(PLUGIN_DIR)
+                loop = asyncio.get_running_loop()
+                result = await loop.run_in_executor(None, download_xray, target_dir)
+                if result.get("success") and result.get("path"):
+                    xray_manager.xray_binary_path = result["path"]
+                    print(
+                        f"Xray Decky Plugin: Re-downloaded xray-core {result.get('version')} "
+                        f"to {xray_manager.xray_binary_path}"
+                    )
+                return result
+            except Exception as e:
+                return {
+                    "success": False,
+                    "error": str(e),
+                    "errorCode": "ENSURE_BINARY_ERROR",
+                }
 
     async def _ensure_singbox_binary(self) -> Dict[str, Any]:
         """
         Ensure the sing-box binary exists, downloading it on first use.
-
-        Unlike xray-core (ensured at startup), sing-box is fetched only when
-        a hysteria2/tuic profile actually connects, so xray-only users never
-        download a second core. Runs the blocking download in a thread.
+        Serialized under _binary_lock (never _connection_lock).
         """
-        try:
-            from backend.src.singbox_downloader import ensure_singbox_binary
+        async with self._get_binary_lock():
+            try:
+                from backend.src.singbox_downloader import ensure_singbox_binary
 
-            binary_path = Path(singbox_manager.binary_path)
-            loop = asyncio.get_running_loop()
-            result = await loop.run_in_executor(
-                None, ensure_singbox_binary, binary_path
-            )
-            if result.get("success"):
-                new_path = result.get("path")
-                if new_path:
-                    singbox_manager.binary_path = new_path
-                if not result.get("alreadyPresent"):
-                    print(
-                        f"Xray Decky Plugin: Downloaded sing-box {result.get('version')} "
-                        f"to {singbox_manager.binary_path}"
-                    )
-            else:
-                print(
-                    f"Xray Decky Plugin: sing-box not available: {result.get('error')}"
+                binary_path = Path(singbox_manager.binary_path)
+                loop = asyncio.get_running_loop()
+                result = await loop.run_in_executor(
+                    None, ensure_singbox_binary, binary_path
                 )
-            return result
-        except Exception as e:
-            print(f"Xray Decky Plugin: Failed to ensure sing-box binary: {e}")
-            return {
-                "success": False,
-                "error": str(e),
-                "errorCode": "ENSURE_BINARY_ERROR",
-            }
+                if result.get("success"):
+                    new_path = result.get("path")
+                    if new_path:
+                        singbox_manager.binary_path = new_path
+                    if not result.get("alreadyPresent"):
+                        print(
+                            f"Xray Decky Plugin: Downloaded sing-box {result.get('version')} "
+                            f"to {singbox_manager.binary_path}"
+                        )
+                else:
+                    print(
+                        f"Xray Decky Plugin: sing-box not available: {result.get('error')}"
+                    )
+                return result
+            except Exception as e:
+                print(f"Xray Decky Plugin: Failed to ensure sing-box binary: {e}")
+                return {
+                    "success": False,
+                    "error": str(e),
+                    "errorCode": "ENSURE_BINARY_ERROR",
+                }
+
+    async def _teardown_all(self) -> None:
+        """
+        Two-phase deadlock-free unconditional teardown for _unload and _uninstall.
+
+        Phase 1 runs BEFORE acquiring _connection_lock so in-flight HTTP
+        handlers and pending binary downloads cancel/finish cleanly instead of
+        deadlocking AppRunner.cleanup(). Phase 2 acquires _connection_lock and
+        unconditionally clears system proxy, TUN routes/interface, both cores,
+        connection state, and the kill switch firewall chain.
+        """
+        # Phase 1 (before _connection_lock):
+        self._connect_generation = getattr(self, "_connect_generation", 0) + 1
+        await self._stop_supervisor()
+        await self._cancel_task_attr("_refresh_task")
+        await self._cancel_task_attr("_xray_ensure_task")
+        await self._cancel_task_attr("_pending_binary_task")
+
+        runner = getattr(self, "_import_runner", None)
+        if runner is not None:
+            self._import_runner = None
+            try:
+                await runner.cleanup()
+            except Exception as e:
+                print(f"Xray Decky Plugin: import server cleanup failed: {e}")
+
+        # Phase 2 (under _connection_lock):
+        async with self._get_connection_lock():
+            try:
+                await system_proxy_manager.clear_system_proxy()
+            except Exception as e:
+                print(f"Xray Decky Plugin: system proxy cleanup failed: {e}")
+            system_proxy_pref = settings.getSetting("systemProxy", {})
+            if system_proxy_pref.get("enabled", False):
+                system_proxy_pref["enabled"] = False
+                settings.setSetting("systemProxy", system_proxy_pref)
+                settings.commit()
+
+            try:
+                await tun_manager.remove_system_route()
+            except Exception as e:
+                print(f"Xray Decky Plugin: route cleanup failed: {e}")
+            try:
+                await tun_manager.cleanup_tun_interface()
+            except Exception as e:
+                print(f"Xray Decky Plugin: TUN interface cleanup failed: {e}")
+
+            for core in (xray_manager, singbox_manager):
+                try:
+                    await core.stop()
+                except Exception as e:
+                    print(f"Xray Decky Plugin: {_core_name(core)} stop failed: {e}")
+
+            traffic_stats.reset()
+            connection_state = get_connection_state()
+            was_active = connection_state.status != ConnectionStatus.DISCONNECTED
+            connection_state.set_disconnected()
+            if was_active:
+                settings.setSetting(
+                    "connectionState",
+                    {"status": "disconnected", "disconnectedAt": int(time.time())},
+                )
+                settings.commit()
+
+            # Deactivate kill switch unconditionally so no DROP chain remains.
+            await kill_switch.deactivate()
+            kill_switch_pref = settings.getSetting("killSwitch", {})
+            if kill_switch_pref.get("isActive", False):
+                kill_switch_pref["isActive"] = False
+                settings.setSetting("killSwitch", kill_switch_pref)
+                settings.commit()
 
     async def _unload(self):
-        """
-        Cleanup code called when the plugin is unloaded.
-        """
+        """Cleanup code called when the plugin is unloaded."""
         print("Xray Decky Plugin: Backend unloading")
-        # Stop crash supervision before tearing anything down
-        await self._stop_supervisor()
-
-        # Stop the subscription auto-refresh loop.
-        refresh_task = getattr(self, "_refresh_task", None)
-        if refresh_task is not None:
-            refresh_task.cancel()
-            try:
-                await refresh_task
-            except (asyncio.CancelledError, Exception):
-                pass
-            self._refresh_task = None
-
-        # Stop import HTTP server
-        if getattr(self, "_import_runner", None) is not None:
-            await self._import_runner.cleanup()
-            self._import_runner = None
-
-        # Clear system proxy if active
-        system_proxy_pref = settings.getSetting("systemProxy", {})
-        if system_proxy_pref.get("enabled", False):
-            await system_proxy_manager.clear_system_proxy()
-            system_proxy_pref["enabled"] = False
-            settings.setSetting("systemProxy", system_proxy_pref)
-            settings.commit()
-
-        # Stop the proxy core if running
-        connection_state = get_connection_state()
-        if connection_state.status == ConnectionStatus.CONNECTED:
-            tun_pref = settings.getSetting("tunMode", {})
-            if tun_pref.get("enabled", False):
-                await tun_manager.remove_system_route()
-                await tun_manager.cleanup_tun_interface()
-            await active_core_manager.stop()
-            connection_state.set_disconnected()
-
-        # Deactivate kill switch unconditionally. deactivate() is idempotent and
-        # safe to call even when the in-memory state says inactive: after a
-        # plugin reload a fresh KillSwitch reports isActive=False while the
-        # firewall chain may still be live, so gating on that flag would leave a
-        # DROP rule blocking the whole system after unload/uninstall.
-        await kill_switch.deactivate()
+        await self._teardown_all()
 
     async def _uninstall(self):
         """
         Cleanup code called when the plugin is uninstalled. Restores the
         network unconditionally: a plugin being removed must never leave
-        firewall rules, routes or a system proxy behind (lesson learned from
-        ToMoon's resolv.conf failure mode).
+        firewall rules, routes or a system proxy behind.
         """
         print("Xray Decky Plugin: Uninstalling, restoring network state")
-        await self._stop_supervisor()
-        try:
-            await system_proxy_manager.clear_system_proxy()
-        except Exception as e:
-            print(f"Xray Decky Plugin: system proxy cleanup failed: {e}")
-        try:
-            await tun_manager.remove_system_route()
-        except Exception as e:
-            print(f"Xray Decky Plugin: route cleanup failed: {e}")
-        # Uninstall must leave nothing running: stop both cores; each stop is
-        # a no-op when that core has no process.
-        for core in (xray_manager, singbox_manager):
-            try:
-                await core.stop()
-            except Exception as e:
-                print(f"Xray Decky Plugin: {_core_name(core)} stop failed: {e}")
-        await kill_switch.deactivate()
-
-    # SettingsManager wrapper methods
-    async def settings_read(self) -> Dict[str, Any]:
-        """Read settings from SettingsManager."""
-        try:
-            settings.read()
-            return {"success": True}
-        except Exception as e:
-            return {"success": False, "error": str(e)}
-
-    async def settings_commit(self) -> Dict[str, Any]:
-        """Commit settings to SettingsManager."""
-        try:
-            settings.commit()
-            return {"success": True}
-        except Exception as e:
-            return {"success": False, "error": str(e)}
-
-    async def settings_getSetting(self, key: str, defaults: Any) -> Dict[str, Any]:
-        """Get a setting value from SettingsManager."""
-        try:
-            value = settings.getSetting(key, defaults)
-            return {"success": True, "value": value}
-        except Exception as e:
-            return {"success": False, "error": str(e)}
-
-    async def settings_setSetting(self, key: str, value: Any) -> Dict[str, Any]:
-        """Set a setting value in SettingsManager."""
-        try:
-            settings.setSetting(key, value)
-            return {"success": True}
-        except Exception as e:
-            return {"success": False, "error": str(e)}
+        await self._teardown_all()
 
     # VLESS Configuration Management
     async def import_vless_config(self, url: str) -> Dict[str, Any]:
@@ -626,12 +666,13 @@ class Plugin:
                 return create_error_response(
                     ErrorCode.INVALID_URL, result.get("error") or "Import failed"
                 )
-            return create_success_response(
-                {
-                    "config": result.get("config"),
-                    "profileCount": result.get("profileCount", 0),
-                }
-            )
+            payload: Dict[str, Any] = {
+                "config": result.get("config"),
+                "profileCount": result.get("profileCount", 0),
+            }
+            if result.get("skippedCount"):
+                payload["skippedCount"] = result["skippedCount"]
+            return create_success_response(payload)
 
         except Exception as e:
             return create_error_response(
@@ -664,7 +705,7 @@ class Plugin:
         Returns https baseUrl so the page is in a secure context and Paste works.
 
         Returns:
-            { 'baseUrl': 'https://{lan_ip}:{port}', 'path': '/import' }
+            { 'baseUrl': 'https://{lan_ip}:{port}', 'path': '/import', 'token': str, 'allowLan': bool }
         """
         try:
             import_server_config = settings.getSetting("importServer", {"port": 8765})
@@ -675,7 +716,12 @@ class Plugin:
             # LAN URL would be dead — be honest and point at localhost.
             host = _get_lan_ip() if allow_lan else "127.0.0.1"
             base_url = f"https://{host}:{port}"
-            return {"baseUrl": base_url, "path": "/import", "allowLan": allow_lan}
+            return {
+                "baseUrl": base_url,
+                "path": "/import",
+                "token": ensure_import_token(settings),
+                "allowLan": allow_lan,
+            }
         except Exception as e:
             return create_error_response(
                 ErrorCode.UNKNOWN_ERROR, f"Failed to get import URL: {str(e)}"
@@ -684,7 +730,7 @@ class Plugin:
     async def get_admin_panel_url(self) -> Dict[str, Any]:
         """
         Get URL for the LAN admin panel (for QR code), including the
-        per-install access token as a query parameter.
+        per-install access token (encoded as a #token= fragment by the QAM).
 
         Returns:
             { 'baseUrl': 'https://{lan_ip}:{port}', 'path': '/admin', 'token': str }
@@ -715,22 +761,23 @@ class Plugin:
         default), 127.0.0.1 when restricted (Deck-only). The xray connection
         itself is unaffected.
         """
-        try:
-            save_lan_access(settings, bool(enabled))
-            if getattr(self, "_import_runner", None) is not None:
-                await self._import_runner.cleanup()
-                self._import_runner = None
-            await self._start_import_server()
-            return create_success_response(
-                {
-                    "allowLan": lan_access_enabled(settings),
-                    "serverRunning": self._import_runner is not None,
-                }
-            )
-        except Exception as e:
-            return create_error_response(
-                ErrorCode.UNKNOWN_ERROR, f"Failed to change LAN access: {str(e)}"
-            )
+        async with self._get_lan_lock():
+            try:
+                save_lan_access(settings, bool(enabled))
+                if getattr(self, "_import_runner", None) is not None:
+                    await self._import_runner.cleanup()
+                    self._import_runner = None
+                await self._start_import_server()
+                return create_success_response(
+                    {
+                        "allowLan": lan_access_enabled(settings),
+                        "serverRunning": self._import_runner is not None,
+                    }
+                )
+            except Exception as e:
+                return create_error_response(
+                    ErrorCode.UNKNOWN_ERROR, f"Failed to change LAN access: {str(e)}"
+                )
 
     async def check_updates(self) -> Dict[str, Any]:
         """
@@ -800,23 +847,39 @@ class Plugin:
             { 'success': bool, 'activeId': str, 'reconnected': bool }
         """
         try:
-            was_connected = (
-                get_connection_state().status == ConnectionStatus.CONNECTED
-            )
-            if not profile_store.set_active(profile_id):
+            target = profile_store.get(profile_id)
+            if target is None:
                 return create_error_response(
                     ErrorCode.INVALID_CONFIG, "Profile not found"
                 )
 
-            reconnected = False
-            if was_connected:
-                await self.toggle_connection(False)
-                result = await self.toggle_connection(True)
-                reconnected = bool(result.get("success", False))
+            # Pre-ensure sing-box outside _connection_lock if switching to a
+            # sing-box profile while connected so downloads never hold the lock.
+            if get_connection_state().status == ConnectionStatus.CONNECTED:
+                required_core = target.get("core") or core_for_protocol(
+                    target.get("protocol", "vless")
+                )
+                if required_core == "sing-box":
+                    await self._ensure_singbox_binary()
 
-            return create_success_response(
-                {"activeId": profile_id, "reconnected": reconnected}
-            )
+            async with self._get_connection_lock():
+                was_connected = (
+                    get_connection_state().status == ConnectionStatus.CONNECTED
+                )
+                if not profile_store.set_active(profile_id):
+                    return create_error_response(
+                        ErrorCode.INVALID_CONFIG, "Profile not found"
+                    )
+
+                reconnected = False
+                if was_connected:
+                    await self._disconnect_locked()
+                    result = await self._connect_locked()
+                    reconnected = bool(result.get("success", False))
+
+                return create_success_response(
+                    {"activeId": profile_id, "reconnected": reconnected}
+                )
         except Exception as e:
             return create_error_response(
                 ErrorCode.UNKNOWN_ERROR, f"Failed to switch profile: {str(e)}"
@@ -830,28 +893,29 @@ class Plugin:
         Returns:
             { 'success': bool, 'activeId': str | None }
         """
-        try:
-            connection_state = get_connection_state()
-            if (
-                connection_state.status
-                in (ConnectionStatus.CONNECTED, ConnectionStatus.CONNECTING)
-                and profile_store.get_active_id() == profile_id
-            ):
-                return create_error_response(
-                    ErrorCode.CONNECTION_ACTIVE,
-                    "Disconnect before removing the active profile.",
+        async with self._get_connection_lock():
+            try:
+                connection_state = get_connection_state()
+                if (
+                    connection_state.status
+                    in (ConnectionStatus.CONNECTED, ConnectionStatus.CONNECTING)
+                    and profile_store.get_active_id() == profile_id
+                ):
+                    return create_error_response(
+                        ErrorCode.CONNECTION_ACTIVE,
+                        "Disconnect before removing the active profile.",
+                    )
+                if not profile_store.remove(profile_id):
+                    return create_error_response(
+                        ErrorCode.INVALID_CONFIG, "Profile not found"
+                    )
+                return create_success_response(
+                    {"activeId": profile_store.get_active_id()}
                 )
-            if not profile_store.remove(profile_id):
+            except Exception as e:
                 return create_error_response(
-                    ErrorCode.INVALID_CONFIG, "Profile not found"
+                    ErrorCode.UNKNOWN_ERROR, f"Failed to remove profile: {str(e)}"
                 )
-            return create_success_response(
-                {"activeId": profile_store.get_active_id()}
-            )
-        except Exception as e:
-            return create_error_response(
-                ErrorCode.UNKNOWN_ERROR, f"Failed to remove profile: {str(e)}"
-            )
 
     async def refresh_subscription(self) -> Dict[str, Any]:
         """
@@ -1016,41 +1080,47 @@ class Plugin:
         Returns:
             { 'success': bool, 'error': str | None }
         """
-        connection_state = get_connection_state()
-        status = connection_state.status
-        if status in (
-            ConnectionStatus.CONNECTED,
-            ConnectionStatus.CONNECTING,
-            ConnectionStatus.BLOCKED,
-        ):
-            return create_error_response(
-                ErrorCode.CONNECTION_ACTIVE,
-                "Disconnect before resetting configuration.",
-            )
-        try:
-            # Clear system proxy unconditionally so SOCKS is not left on after reset
-            await system_proxy_manager.clear_system_proxy()
-            system_proxy_pref = settings.getSetting("systemProxy", {})
-            if system_proxy_pref.get("enabled", False):
-                system_proxy_pref["enabled"] = False
-                settings.setSetting("systemProxy", system_proxy_pref)
-
-            # Clears the whole profile list and the legacy vlessConfig mirror.
-            profile_store.clear()
-
+        async with self._get_connection_lock():
+            connection_state = get_connection_state()
+            status = connection_state.status
+            if status in (
+                ConnectionStatus.CONNECTED,
+                ConnectionStatus.CONNECTING,
+                ConnectionStatus.BLOCKED,
+            ):
+                return create_error_response(
+                    ErrorCode.CONNECTION_ACTIVE,
+                    "Disconnect before resetting configuration.",
+                )
             try:
-                from decky import emit
+                # Clear system proxy unconditionally so SOCKS is not left on after reset
+                await system_proxy_manager.clear_system_proxy()
+                system_proxy_pref = settings.getSetting("systemProxy", {})
+                if system_proxy_pref.get("enabled", False):
+                    system_proxy_pref["enabled"] = False
+                    settings.setSetting("systemProxy", system_proxy_pref)
 
-                await emit("vless_config_updated")
+                # Clears the whole profile list and the legacy vlessConfig mirror.
+                profile_store.clear()
+                # Rotate the QR import token immediately so any old setup QR cannot
+                # be replayed to hijack traffic or harvest adminUrl after reset.
+                rotate_import_token(settings)
+
+                try:
+                    from decky import emit
+
+                    await emit("vless_config_updated")
+                except Exception as e:
+                    print(
+                        f"Xray Decky Plugin: Failed to emit vless_config_updated: {e}"
+                    )
+
+                return create_success_response()
             except Exception as e:
-                print(f"Xray Decky Plugin: Failed to emit vless_config_updated: {e}")
-
-            return create_success_response()
-        except Exception as e:
-            return create_error_response(
-                ErrorCode.UNKNOWN_ERROR,
-                f"Failed to reset configuration: {str(e)}",
-            )
+                return create_error_response(
+                    ErrorCode.UNKNOWN_ERROR,
+                    f"Failed to reset configuration: {str(e)}",
+                )
 
     # TUN Mode Management
     async def check_tun_privileges(self) -> Dict[str, Any]:
@@ -1154,44 +1224,45 @@ class Plugin:
                 'error': str | None
             }
         """
-        try:
-            # Check privileges first
-            privilege_result = await tun_manager.check_privileges()
-            has_privileges = privilege_result.get("hasPrivileges", False)
+        async with self._get_connection_lock():
+            try:
+                # Check privileges first
+                privilege_result = await tun_manager.check_privileges()
+                has_privileges = privilege_result.get("hasPrivileges", False)
 
-            if enabled and not has_privileges:
-                return create_error_response(
-                    ErrorCode.PRIVILEGES_INSUFFICIENT,
-                    "TUN mode requires elevated privileges. Please complete installation steps.",
+                if enabled and not has_privileges:
+                    return create_error_response(
+                        ErrorCode.PRIVILEGES_INSUFFICIENT,
+                        "TUN mode requires elevated privileges. Please complete installation steps.",
+                    )
+
+                # Update preference
+                tun_pref = settings.getSetting("tunMode", {})
+                tun_pref["enabled"] = enabled
+                tun_pref["hasPrivileges"] = has_privileges
+                if enabled:
+                    tun_pref["lastEnabledAt"] = int(time.time())
+                else:
+                    tun_pref["lastDisabledAt"] = int(time.time())
+                settings.setSetting("tunMode", tun_pref)
+                settings.commit()
+
+                return create_success_response(
+                    {"enabled": enabled, "hasPrivileges": has_privileges}
                 )
 
-            # Update preference
-            tun_pref = settings.getSetting("tunMode", {})
-            tun_pref["enabled"] = enabled
-            tun_pref["hasPrivileges"] = has_privileges
-            if enabled:
-                tun_pref["lastEnabledAt"] = int(time.time())
-            else:
-                tun_pref["lastDisabledAt"] = int(time.time())
-            settings.setSetting("tunMode", tun_pref)
-            settings.commit()
-
-            return create_success_response(
-                {"enabled": enabled, "hasPrivileges": has_privileges}
-            )
-
-        except Exception as e:
-            return create_error_response(
-                ErrorCode.UNKNOWN_ERROR, f"Failed to toggle TUN mode: {str(e)}"
-            )
+            except Exception as e:
+                return create_error_response(
+                    ErrorCode.UNKNOWN_ERROR, f"Failed to toggle TUN mode: {str(e)}"
+                )
 
     # Process supervision
     async def _stop_supervisor(self) -> None:
         """Cancel crash supervision before an intentional stop."""
         supervisor = getattr(self, "_supervisor", None)
+        self._supervisor = None
         if supervisor is not None:
             await supervisor.stop()
-            self._supervisor = None
 
     def _start_supervisor(
         self, config: Dict[str, Any], tun_mode: bool, manager=None
@@ -1200,6 +1271,7 @@ class Plugin:
         if manager is None:
             manager = active_core_manager
         core_name = _core_name(manager)
+        supervisor_ref: list[Optional[XraySupervisor]] = [None]
 
         async def wait_for_exit() -> Optional[int]:
             process = manager.process
@@ -1211,81 +1283,93 @@ class Plugin:
             return await process.wait()
 
         async def on_crash(returncode: Optional[int]) -> None:
-            print(
-                f"Xray Decky Plugin: {core_name} exited unexpectedly "
-                f"(code {returncode}); engaging fail-safe"
-            )
-            connection_state = get_connection_state()
-            kill_switch_pref = settings.getSetting("killSwitch", {})
-            if kill_switch_pref.get("enabled", False):
-                kill_result = await kill_switch.activate(
-                    connection_state.xray_process_id or 0
+            async with self._get_connection_lock():
+                if getattr(self, "_supervisor", None) is not supervisor_ref[0]:
+                    return
+                print(
+                    f"Xray Decky Plugin: {core_name} exited unexpectedly "
+                    f"(code {returncode}); engaging fail-safe"
                 )
-                if kill_result.get("success"):
-                    kill_switch_pref["isActive"] = True
-                    kill_switch_pref["activatedAt"] = int(time.time())
-                    connection_state.set_blocked()
-                    settings.setSetting("killSwitch", kill_switch_pref)
-                    settings.commit()
-                else:
-                    print(
-                        "Warning: kill switch failed to activate after crash: "
-                        f"{kill_result.get('error')}"
+                connection_state = get_connection_state()
+                kill_switch_pref = settings.getSetting("killSwitch", {})
+                if kill_switch_pref.get("enabled", False):
+                    kill_result = await kill_switch.activate(
+                        connection_state.xray_process_id or 0
                     )
+                    if kill_result.get("success"):
+                        kill_switch_pref["isActive"] = True
+                        kill_switch_pref["activatedAt"] = int(time.time())
+                        connection_state.set_blocked()
+                        settings.setSetting("killSwitch", kill_switch_pref)
+                        settings.commit()
+                    else:
+                        print(
+                            "Warning: kill switch failed to activate after crash: "
+                            f"{kill_result.get('error')}"
+                        )
+                        connection_state.set_error(
+                            f"{core_name} crashed and the kill switch failed to engage",
+                            ErrorCode.PROCESS_FAILED,
+                        )
+                else:
                     connection_state.set_error(
-                        f"{core_name} crashed and the kill switch failed to engage",
+                        f"{core_name} process terminated unexpectedly",
                         ErrorCode.PROCESS_FAILED,
                     )
-            else:
-                connection_state.set_error(
-                    f"{core_name} process terminated unexpectedly",
-                    ErrorCode.PROCESS_FAILED,
-                )
 
         async def restart() -> bool:
-            config_file = manager.config_file
-            if not config_file or not os.path.exists(config_file):
-                outbound_if = (
-                    await tun_manager.get_physical_interface() if tun_mode else None
-                )
-                if tun_mode and not outbound_if:
+            async with self._get_connection_lock():
+                if getattr(self, "_supervisor", None) is not supervisor_ref[0]:
                     return False
-                config_file = manager.generate_config(
-                    config, tun_mode, outbound_if
-                )
-            result = await manager.start(config_file)
-            if not result.get("success", False):
-                return False
-
-            if tun_mode:
-                route_result = await tun_manager.setup_system_route()
-                if not route_result.get("success"):
-                    print(
-                        "Xray Decky Plugin: TUN route re-setup failed after "
-                        f"restart: {route_result.get('error', 'Unknown')}"
+                config_file = manager.config_file
+                if not config_file or not os.path.exists(config_file):
+                    outbound_if = (
+                        await tun_manager.get_physical_interface()
+                        if tun_mode
+                        else None
                     )
+                    if tun_mode and not outbound_if:
+                        return False
+                    config_file = manager.generate_config(
+                        config, tun_mode, outbound_if
+                    )
+                result = await manager.start(config_file)
+                if not result.get("success", False):
+                    return False
 
-            connection_state = get_connection_state()
-            connection_state.set_connected(
-                result.get("processId"), config_file, config
-            )
+                if tun_mode:
+                    route_result = await tun_manager.setup_system_route()
+                    if not route_result.get("success"):
+                        # Fail closed: stop the unrouted core and leave the
+                        # kill switch engaged so traffic never leaks unproxied.
+                        print(
+                            "Xray Decky Plugin: TUN route re-setup failed after "
+                            f"restart: {route_result.get('error', 'Unknown')}"
+                        )
+                        await manager.stop()
+                        return False
 
-            # Lift the kill switch we engaged on crash — traffic is safe again.
-            kill_switch_pref = settings.getSetting("killSwitch", {})
-            if kill_switch_pref.get("isActive", False):
-                deactivate_result = await kill_switch.deactivate()
-                if deactivate_result.get("success"):
-                    kill_switch_pref["isActive"] = False
-                    kill_switch_pref["deactivatedAt"] = int(time.time())
-                    settings.setSetting("killSwitch", kill_switch_pref)
-                    settings.commit()
+                connection_state = get_connection_state()
+                connection_state.set_connected(
+                    result.get("processId"), config_file, config
+                )
 
-            settings.setSetting(
-                "connectionState",
-                {"status": "connected", "connectedAt": int(time.time())},
-            )
-            settings.commit()
-            return True
+                # Lift the kill switch we engaged on crash — traffic is safe again.
+                kill_switch_pref = settings.getSetting("killSwitch", {})
+                if kill_switch_pref.get("isActive", False):
+                    deactivate_result = await kill_switch.deactivate()
+                    if deactivate_result.get("success"):
+                        kill_switch_pref["isActive"] = False
+                        kill_switch_pref["deactivatedAt"] = int(time.time())
+                        settings.setSetting("killSwitch", kill_switch_pref)
+                        settings.commit()
+
+                settings.setSetting(
+                    "connectionState",
+                    {"status": "connected", "connectedAt": int(time.time())},
+                )
+                settings.commit()
+                return True
 
         async def on_recovered(attempt: int) -> None:
             print(
@@ -1293,35 +1377,271 @@ class Plugin:
             )
 
         async def on_gave_up() -> None:
-            print(
-                f"Xray Decky Plugin: {core_name} keeps crashing; auto-restart gave up"
-            )
-            connection_state = get_connection_state()
-            kill_switch_pref = settings.getSetting("killSwitch", {})
-            if kill_switch_pref.get("isActive", False):
-                connection_state.set_blocked()
-                persisted_status = "blocked"
-            else:
-                connection_state.set_error(
-                    f"{core_name} keeps crashing; auto-restart gave up",
-                    ErrorCode.PROCESS_FAILED,
+            async with self._get_connection_lock():
+                if getattr(self, "_supervisor", None) is not supervisor_ref[0]:
+                    return
+                print(
+                    f"Xray Decky Plugin: {core_name} keeps crashing; auto-restart gave up"
                 )
-                persisted_status = "error"
-            settings.setSetting("connectionState", {"status": persisted_status})
-            settings.commit()
-            # Release process/config-file references of the dead process.
-            await manager.stop()
+                # Clear system proxy and TUN routing so dead proxy settings are
+                # never left behind after the supervisor gives up.
+                try:
+                    await system_proxy_manager.clear_system_proxy()
+                except Exception as e:
+                    print(f"Xray Decky Plugin: system proxy cleanup failed: {e}")
+                system_proxy_pref = settings.getSetting("systemProxy", {})
+                if system_proxy_pref.get("enabled", False):
+                    system_proxy_pref["enabled"] = False
+                    settings.setSetting("systemProxy", system_proxy_pref)
 
-        self._supervisor = XraySupervisor(
+                if tun_mode:
+                    try:
+                        await tun_manager.remove_system_route()
+                    except Exception as e:
+                        print(f"Xray Decky Plugin: TUN route cleanup failed: {e}")
+                    try:
+                        await tun_manager.cleanup_tun_interface()
+                    except Exception as e:
+                        print(f"Xray Decky Plugin: TUN interface cleanup failed: {e}")
+
+                traffic_stats.reset()
+                connection_state = get_connection_state()
+                kill_switch_pref = settings.getSetting("killSwitch", {})
+                if kill_switch_pref.get("isActive", False):
+                    connection_state.set_blocked()
+                    persisted_status = "blocked"
+                else:
+                    connection_state.set_error(
+                        f"{core_name} keeps crashing; auto-restart gave up",
+                        ErrorCode.PROCESS_FAILED,
+                    )
+                    persisted_status = "error"
+                settings.setSetting("connectionState", {"status": persisted_status})
+                settings.commit()
+                # Release process/config-file references of the dead process.
+                await manager.stop()
+
+        supervisor = XraySupervisor(
             wait_for_exit=wait_for_exit,
             on_crash=on_crash,
             restart=restart,
             on_recovered=on_recovered,
             on_gave_up=on_gave_up,
         )
-        self._supervisor.start()
+        supervisor_ref[0] = supervisor
+        self._supervisor = supervisor
+        supervisor.start()
 
     # Connection Management
+    async def _connect_locked(self) -> Dict[str, Any]:
+        """Connect proxy core. Caller must hold ``_get_connection_lock()``."""
+        global active_core_manager
+        connection_state = get_connection_state()
+
+        if connection_state.status == ConnectionStatus.CONNECTED:
+            return create_success_response(
+                {
+                    "status": "connected",
+                    "processId": connection_state.xray_process_id,
+                }
+            )
+
+        if (
+            connection_state.status == ConnectionStatus.CONNECTING
+            and active_core_manager.is_running()
+        ):
+            return create_error_response(
+                ErrorCode.CONNECTION_ACTIVE,
+                "Connection attempt already in progress.",
+            )
+
+        # Cancel any pending crash-recovery so a supervisor mid-backoff
+        # can't start a second proxy process underneath us.
+        await self._stop_supervisor()
+
+        # Load and validate config
+        config = settings.getSetting("vlessConfig", None)
+        if not config:
+            connection_state.set_error("No VLESS config stored", ErrorCode.NO_CONFIG)
+            return create_error_response(ErrorCode.NO_CONFIG)
+
+        if not config.get("isValid", False):
+            connection_state.set_error(
+                "VLESS config is invalid", ErrorCode.INVALID_CONFIG
+            )
+            return create_error_response(ErrorCode.INVALID_CONFIG)
+
+        required_core = config.get("core") or core_for_protocol(
+            config.get("protocol", "vless")
+        )
+        manager = singbox_manager if required_core == "sing-box" else xray_manager
+        active_core_manager = manager
+
+        # Set connecting status
+        connection_state.set_connecting()
+
+        # Get TUN mode preference
+        tun_pref = settings.getSetting("tunMode", {})
+        tun_mode = tun_pref.get("enabled", False)
+
+        # If TUN mode is enabled, check privileges
+        if tun_mode:
+            has_privileges = tun_pref.get("hasPrivileges", False)
+            if not has_privileges:
+                privilege_result = await tun_manager.check_privileges()
+                has_privileges = privilege_result.get("hasPrivileges", False)
+
+                if not has_privileges:
+                    connection_state.set_error(
+                        "TUN mode requires elevated privileges",
+                        ErrorCode.PRIVILEGES_INSUFFICIENT,
+                    )
+                    return create_error_response(
+                        ErrorCode.PRIVILEGES_INSUFFICIENT,
+                        "TUN mode requires elevated privileges. Please complete installation steps.",
+                    )
+
+            # Track the interface name; xray-core itself creates
+            # xray0 from its TUN inbound config (native since v26.1.23).
+            await tun_manager.create_tun_interface()
+
+        # TUN: get physical interface for sockopt.interface (avoids routing loop)
+        outbound_if = (
+            await tun_manager.get_physical_interface() if tun_mode else None
+        )
+        if tun_mode and not outbound_if:
+            connection_state.set_error(
+                "TUN: could not determine physical interface",
+                ErrorCode.UNKNOWN_ERROR,
+            )
+            return create_error_response(
+                ErrorCode.UNKNOWN_ERROR,
+                "TUN mode: could not get default route interface. Check network.",
+            )
+
+        config_file = manager.generate_config(config, tun_mode, outbound_if)
+
+        # Start the proxy core the profile needs
+        result = await manager.start(config_file)
+
+        if not result.get("success", False):
+            error_msg = result.get(
+                "error", f"Failed to start {_core_name(manager)}"
+            )
+            error_code = result.get("errorCode", ErrorCode.PROCESS_FAILED)
+            connection_state.set_error(error_msg, error_code)
+            return create_error_response(error_code, error_msg)
+
+        # TUN: setup system routing + system proxy.
+        if tun_mode:
+            route_result = await tun_manager.setup_system_route()
+            if not route_result.get("success"):
+                # TUN was explicitly requested: fail loudly. Silently
+                # degrading to SOCKS-only would leave Gaming Mode
+                # traffic unproxied while the UI claims otherwise.
+                await manager.stop()
+                error_msg = (
+                    "TUN route setup failed: "
+                    f"{route_result.get('error', 'Unknown')}. "
+                    "Disable TUN mode to use SOCKS/HTTP proxy only."
+                )
+                connection_state.set_error(error_msg, ErrorCode.IPTABLES_FAILED)
+                return create_error_response(ErrorCode.IPTABLES_FAILED, error_msg)
+
+            # Auto-enable System Proxy (gsettings for GTK/Qt apps)
+            proxy_result = await system_proxy_manager.set_system_proxy(
+                socks_port=10808, http_port=10809
+            )
+            if proxy_result.get("success"):
+                system_proxy_pref = settings.getSetting("systemProxy", {})
+                system_proxy_pref["enabled"] = True
+                system_proxy_pref["autoEnabled"] = True
+                system_proxy_pref["lastEnabledAt"] = int(time.time())
+                settings.setSetting("systemProxy", system_proxy_pref)
+            # Note: Don't fail connection if system proxy fails
+
+        # Update connection state
+        process_id = result.get("processId")
+        connection_state.set_connected(process_id, config_file, config)
+
+        # Deactivate kill switch if active (connection restored)
+        kill_switch_pref = settings.getSetting("killSwitch", {})
+        if kill_switch_pref.get("isActive", False):
+            await kill_switch.deactivate()
+            kill_switch_pref["isActive"] = False
+            kill_switch_pref["deactivatedAt"] = int(time.time())
+            settings.setSetting("killSwitch", kill_switch_pref)
+            settings.commit()
+
+        # Persist connection state
+        settings.setSetting(
+            "connectionState",
+            {"status": "connected", "connectedAt": int(time.time())},
+        )
+        settings.commit()
+
+        # Fresh connection -> fresh speed baseline
+        traffic_stats.reset()
+
+        # Watch the process: crash -> kill switch + bounded auto-restart
+        self._start_supervisor(config, tun_mode, manager)
+
+        return create_success_response(
+            {"status": "connected", "processId": process_id}
+        )
+
+    async def _disconnect_locked(self) -> Dict[str, Any]:
+        """Disconnect proxy core intentionally. Caller must hold ``_get_connection_lock()``."""
+        connection_state = get_connection_state()
+
+        if connection_state.status == ConnectionStatus.DISCONNECTED:
+            return create_success_response({"status": "disconnected"})
+
+        # Intentional stop: cancel crash supervision first so the
+        # exit below is not treated as a crash.
+        await self._stop_supervisor()
+        traffic_stats.reset()
+
+        # Always clear system proxy on disconnect so SOCKS is never left on
+        await system_proxy_manager.clear_system_proxy()
+        system_proxy_pref = settings.getSetting("systemProxy", {})
+        if system_proxy_pref.get("enabled", False):
+            system_proxy_pref["enabled"] = False
+            settings.setSetting("systemProxy", system_proxy_pref)
+
+        # TUN: remove route first, then stop the proxy core
+        tun_pref = settings.getSetting("tunMode", {})
+        if tun_pref.get("enabled", False):
+            await tun_manager.remove_system_route()
+            await tun_manager.cleanup_tun_interface()
+
+        result = await active_core_manager.stop()
+        if not result.get("success", False):
+            print(
+                f"Warning: Failed to stop {_core_name(active_core_manager)} "
+                f"cleanly: {result.get('error')}"
+            )
+
+        connection_state.set_disconnected()
+
+        kill_switch_pref = settings.getSetting("killSwitch", {})
+        final_status = (
+            "blocked" if kill_switch_pref.get("isActive", False) else "disconnected"
+        )
+        if final_status == "blocked":
+            connection_state.set_blocked()
+
+        settings.setSetting(
+            "connectionState",
+            {
+                "status": final_status,
+                "disconnectedAt": int(time.time()),
+            },
+        )
+        settings.commit()
+
+        return create_success_response({"status": final_status})
+
     async def toggle_connection(self, enable: bool) -> Dict[str, Any]:
         """
         Toggle proxy connection on/off.
@@ -1337,263 +1657,101 @@ class Plugin:
                 'processId': int | None
             }
         """
-        global active_core_manager
         connection_state = get_connection_state()
 
         try:
             if enable:
-                # Connect
-                # Check if already connected
-                if connection_state.status == ConnectionStatus.CONNECTED:
-                    return create_success_response(
-                        {
-                            "status": "connected",
-                            "processId": connection_state.xray_process_id,
-                        }
-                    )
-
-                # Cancel any pending crash-recovery so a supervisor mid-backoff
-                # can't start a second xray process underneath us.
-                await self._stop_supervisor()
-
-                # Load and validate config
-                config = settings.getSetting("vlessConfig", None)
-                if not config:
-                    connection_state.set_error(
-                        "No VLESS config stored", ErrorCode.NO_CONFIG
-                    )
-                    return create_error_response(ErrorCode.NO_CONFIG)
-
-                if not config.get("isValid", False):
-                    connection_state.set_error(
-                        "VLESS config is invalid", ErrorCode.INVALID_CONFIG
-                    )
-                    return create_error_response(ErrorCode.INVALID_CONFIG)
-
-                # Dispatch by core: hysteria2/tuic run on the sing-box second
-                # core (downloaded on first use), everything else on xray-core.
-                required_core = config.get("core") or core_for_protocol(
-                    config.get("protocol", "vless")
-                )
-                if required_core == "sing-box":
-                    ensure_result = await self._ensure_singbox_binary()
-                    if not ensure_result.get("success"):
-                        protocol = config.get("protocol", "this protocol")
-                        msg = (
-                            f"{protocol} needs the sing-box core, which could "
-                            "not be downloaded: "
-                            f"{ensure_result.get('error', 'unknown error')}. "
-                            "Check the network connection and try again."
-                        )
-                        connection_state.set_error(msg, ErrorCode.PROCESS_FAILED)
-                        return create_error_response(ErrorCode.PROCESS_FAILED, msg)
-                    manager = singbox_manager
-                else:
-                    manager = xray_manager
-                active_core_manager = manager
-
-                # Set connecting status
-                connection_state.set_connecting()
-
-                # Get TUN mode preference
-                tun_pref = settings.getSetting("tunMode", {})
-                tun_mode = tun_pref.get("enabled", False)
-
-                # If TUN mode is enabled, check privileges
-                if tun_mode:
-                    has_privileges = tun_pref.get("hasPrivileges", False)
-                    if not has_privileges:
-                        # Re-check privileges
-                        privilege_result = await tun_manager.check_privileges()
-                        has_privileges = privilege_result.get("hasPrivileges", False)
-
-                        if not has_privileges:
-                            connection_state.set_error(
-                                "TUN mode requires elevated privileges",
-                                ErrorCode.PRIVILEGES_INSUFFICIENT,
-                            )
-                            return create_error_response(
-                                ErrorCode.PRIVILEGES_INSUFFICIENT,
-                                "TUN mode requires elevated privileges. Please complete installation steps.",
-                            )
-
-                    # Track the interface name; xray-core itself creates
-                    # xray0 from its TUN inbound config (native since v26.1.23).
-                    await tun_manager.create_tun_interface()
-
-                # TUN: get physical interface for sockopt.interface (avoids routing loop)
-                outbound_if = (
-                    await tun_manager.get_physical_interface() if tun_mode else None
-                )
-                if tun_mode and not outbound_if:
-                    connection_state.set_error(
-                        "TUN: could not determine physical interface",
-                        ErrorCode.UNKNOWN_ERROR,
-                    )
-                    return create_error_response(
-                        ErrorCode.UNKNOWN_ERROR,
-                        "TUN mode: could not get default route interface. Check network.",
-                    )
-
-                config_file = manager.generate_config(
-                    config, tun_mode, outbound_if
-                )
-
-                # Start the proxy core the profile needs
-                result = await manager.start(config_file)
-
-                if not result.get("success", False):
-                    error_msg = result.get(
-                        "error", f"Failed to start {_core_name(manager)}"
-                    )
-                    error_code = result.get("errorCode", ErrorCode.PROCESS_FAILED)
-                    connection_state.set_error(error_msg, error_code)
-                    return create_error_response(error_code, error_msg)
-
-                # TUN: setup system routing + system proxy.
-                # The pinned xray-core (>= v26.1.23) creates the TUN interface
-                # natively from its config; only the system route is ours.
-                if tun_mode:
-                    route_result = await tun_manager.setup_system_route()
-                    if not route_result.get("success"):
-                        # TUN was explicitly requested: fail loudly. Silently
-                        # degrading to SOCKS-only would leave Gaming Mode
-                        # traffic unproxied while the UI claims otherwise.
-                        await manager.stop()
-                        error_msg = (
-                            "TUN route setup failed: "
-                            f"{route_result.get('error', 'Unknown')}. "
-                            "Disable TUN mode to use SOCKS/HTTP proxy only."
-                        )
-                        connection_state.set_error(
-                            error_msg, ErrorCode.IPTABLES_FAILED
-                        )
-                        return create_error_response(
-                            ErrorCode.IPTABLES_FAILED, error_msg
-                        )
-
-                    # Auto-enable System Proxy (gsettings for GTK/Qt apps)
-                    proxy_result = await system_proxy_manager.set_system_proxy(
-                        socks_port=10808, http_port=10809
-                    )
-                    if proxy_result.get("success"):
-                        system_proxy_pref = settings.getSetting("systemProxy", {})
-                        system_proxy_pref["enabled"] = True
-                        system_proxy_pref["autoEnabled"] = True  # Mark as auto-enabled
-                        system_proxy_pref["lastEnabledAt"] = int(time.time())
-                        settings.setSetting("systemProxy", system_proxy_pref)
-                    # Note: Don't fail connection if system proxy fails
-
-                # Update connection state
-                process_id = result.get("processId")
-                connection_state.set_connected(process_id, config_file, config)
-
-                # Deactivate kill switch if active (connection restored)
-                kill_switch_pref = settings.getSetting("killSwitch", {})
-                if kill_switch_pref.get("isActive", False):
-                    await kill_switch.deactivate()
-                    kill_switch_pref["isActive"] = False
-                    kill_switch_pref["deactivatedAt"] = int(time.time())
-                    settings.setSetting("killSwitch", kill_switch_pref)
-                    settings.commit()
-
-                # Persist connection state
-                settings.setSetting(
-                    "connectionState",
-                    {"status": "connected", "connectedAt": int(time.time())},
-                )
-                settings.commit()
-
-                # Fresh connection -> fresh speed baseline
-                traffic_stats.reset()
-
-                # Watch the process: crash -> kill switch + bounded auto-restart
-                self._start_supervisor(config, tun_mode, manager)
-
-                return create_success_response(
-                    {"status": "connected", "processId": process_id}
-                )
-
-            else:
-                # Disconnect
-                if connection_state.status == ConnectionStatus.DISCONNECTED:
-                    return create_success_response({"status": "disconnected"})
-
-                # Intentional stop: cancel crash supervision first so the
-                # exit below is not treated as a crash.
-                await self._stop_supervisor()
-                traffic_stats.reset()
-
-                # Always clear system proxy on disconnect so SOCKS is never left on
-                await system_proxy_manager.clear_system_proxy()
-                system_proxy_pref = settings.getSetting("systemProxy", {})
-                if system_proxy_pref.get("enabled", False):
-                    system_proxy_pref["enabled"] = False
-                    settings.setSetting("systemProxy", system_proxy_pref)
-
-                # TUN: remove route first, then stop xray
-                tun_pref = settings.getSetting("tunMode", {})
-                if tun_pref.get("enabled", False):
-                    await tun_manager.remove_system_route()
-                    await tun_manager.cleanup_tun_interface()
-
-                # Stop whichever core is running
-                result = await active_core_manager.stop()
-
-                if not result.get("success", False):
-                    # Log error but still mark as disconnected
-                    print(
-                        f"Warning: Failed to stop {_core_name(active_core_manager)} "
-                        f"cleanly: {result.get('error')}"
-                    )
-
-                # Update connection state
-                connection_state.set_disconnected()
-
-                # Check if kill switch should be activated (unexpected disconnect)
-                kill_switch_pref = settings.getSetting("killSwitch", {})
+                # Fast-fail overlapping connect attempts instead of queueing.
                 if (
-                    kill_switch_pref.get("enabled", False)
-                    and connection_state.xray_process_id
+                    getattr(self, "_connect_in_progress", False)
+                    or self._get_connection_lock().locked()
                 ):
-                    # This was an unexpected disconnect, activate kill switch
-                    kill_result = await kill_switch.activate(
-                        connection_state.xray_process_id
+                    return create_error_response(
+                        ErrorCode.CONNECTION_ACTIVE,
+                        "Connection attempt already in progress.",
                     )
-                    if kill_result.get("success"):
-                        kill_switch_pref["isActive"] = True
-                        kill_switch_pref["activatedAt"] = int(time.time())
-                        connection_state.set_blocked()
-                    else:
-                        # Fail loud: the switch could not engage, so traffic is
-                        # NOT blocked. Surface it instead of silently failing open.
-                        kill_switch_pref["isActive"] = False
-                        print(
-                            "Warning: kill switch failed to activate on "
-                            f"unexpected disconnect: {kill_result.get('error')}"
+
+                self._connect_in_progress = True
+                connect_gen = getattr(self, "_connect_generation", 0)
+                try:
+                    # Ensure required binary OUTSIDE _connection_lock so
+                    # Disconnect or _unload can cancel a slow download cleanly.
+                    config = settings.getSetting("vlessConfig", None)
+                    if config and config.get("isValid", False):
+                        required_core = config.get("core") or core_for_protocol(
+                            config.get("protocol", "vless")
                         )
-                    settings.setSetting("killSwitch", kill_switch_pref)
-                    settings.commit()
+                        if required_core == "sing-box":
+                            task = asyncio.create_task(self._ensure_singbox_binary())
+                            self._pending_binary_task = task
+                            try:
+                                ensure_result = await task
+                            except asyncio.CancelledError:
+                                if (
+                                    connection_state.status
+                                    == ConnectionStatus.CONNECTING
+                                ):
+                                    connection_state.set_disconnected()
+                                return create_success_response(
+                                    {"status": "disconnected"}
+                                )
+                            finally:
+                                if getattr(self, "_pending_binary_task", None) is task:
+                                    self._pending_binary_task = None
 
-                # Persist connection state
-                settings.setSetting(
-                    "connectionState",
-                    {
-                        "status": "disconnected"
-                        if not kill_switch_pref.get("isActive", False)
-                        else "blocked",
-                        "disconnectedAt": int(time.time()),
-                    },
-                )
-                settings.commit()
+                            if not ensure_result.get("success"):
+                                protocol = config.get("protocol", "this protocol")
+                                msg = (
+                                    f"{protocol} needs the sing-box core, which could "
+                                    "not be downloaded: "
+                                    f"{ensure_result.get('error', 'unknown error')}. "
+                                    "Check the network connection and try again."
+                                )
+                                async with self._get_connection_lock():
+                                    connection_state.set_error(
+                                        msg, ErrorCode.PROCESS_FAILED
+                                    )
+                                return create_error_response(
+                                    ErrorCode.PROCESS_FAILED, msg
+                                )
+                        else:
+                            xray_task = getattr(self, "_xray_ensure_task", None)
+                            if xray_task is not None and not xray_task.done():
+                                task = asyncio.create_task(asyncio.shield(xray_task))
+                                self._pending_binary_task = task
+                                try:
+                                    await task
+                                except asyncio.CancelledError:
+                                    if (
+                                        connection_state.status
+                                        == ConnectionStatus.CONNECTING
+                                    ):
+                                        connection_state.set_disconnected()
+                                    return create_success_response(
+                                        {"status": "disconnected"}
+                                    )
+                                finally:
+                                    if (
+                                        getattr(self, "_pending_binary_task", None)
+                                        is task
+                                    ):
+                                        self._pending_binary_task = None
 
-                return create_success_response(
-                    {
-                        "status": "disconnected"
-                        if not kill_switch_pref.get("isActive", False)
-                        else "blocked"
-                    }
-                )
+                    async with self._get_connection_lock():
+                        # If Disconnect or teardown ran while the download was
+                        # finishing, honor it instead of starting the core.
+                        if getattr(self, "_connect_generation", 0) != connect_gen:
+                            return create_success_response({"status": "disconnected"})
+                        return await self._connect_locked()
+                finally:
+                    self._connect_in_progress = False
+            else:
+                # Disconnect: cancel any in-flight binary download first so we
+                # never wait on a 300s download before disconnecting.
+                self._connect_generation = getattr(self, "_connect_generation", 0) + 1
+                await self._cancel_task_attr("_pending_binary_task")
+                async with self._get_connection_lock():
+                    return await self._disconnect_locked()
 
         except Exception as e:
             connection_state.set_error(
@@ -1653,40 +1811,42 @@ class Plugin:
         Returns:
             {'success': bool, 'checked': bool, 'routeRestored': bool}
         """
-        try:
-            connection_state = get_connection_state()
-            if connection_state.status not in (
-                ConnectionStatus.CONNECTED,
-                ConnectionStatus.CONNECTING,
-            ):
-                return create_success_response({"checked": False})
+        async with self._get_connection_lock():
+            try:
+                connection_state = get_connection_state()
+                if connection_state.status not in (
+                    ConnectionStatus.CONNECTED,
+                    ConnectionStatus.CONNECTING,
+                ):
+                    return create_success_response({"checked": False})
 
-            route_restored = False
-            tun_pref = settings.getSetting("tunMode", {})
-            if tun_pref.get("enabled", False) and active_core_manager.is_running():
-                route_result = await tun_manager.ensure_system_route()
-                route_restored = bool(route_result.get("restored", False))
-                if not route_result.get("success", False):
-                    print(
-                        "Xray Decky Plugin: TUN route repair after resume "
-                        f"failed: {route_result.get('error', 'Unknown')}"
-                    )
-                elif route_restored:
-                    print(
-                        "Xray Decky Plugin: TUN default route restored after resume"
-                    )
+                route_restored = False
+                tun_pref = settings.getSetting("tunMode", {})
+                if tun_pref.get("enabled", False) and active_core_manager.is_running():
+                    route_result = await tun_manager.ensure_system_route()
+                    route_restored = bool(route_result.get("restored", False))
+                    if not route_result.get("success", False):
+                        print(
+                            "Xray Decky Plugin: TUN route repair after resume "
+                            f"failed: {route_result.get('error', 'Unknown')}"
+                        )
+                    elif route_restored:
+                        print(
+                            "Xray Decky Plugin: TUN default route restored after resume"
+                        )
 
-            return create_success_response(
-                {"checked": True, "routeRestored": route_restored}
-            )
-        except Exception as e:
-            return create_error_response(
-                ErrorCode.UNKNOWN_ERROR, f"Resume handling failed: {str(e)}"
-            )
+                return create_success_response(
+                    {"checked": True, "routeRestored": route_restored}
+                )
+            except Exception as e:
+                return create_error_response(
+                    ErrorCode.UNKNOWN_ERROR, f"Resume handling failed: {str(e)}"
+                )
 
     async def get_connection_status(self) -> Dict[str, Any]:
         """
-        Get current connection status.
+        Get current connection status (pure read-only; crash detection and
+        recovery belong exclusively to ``XraySupervisor``).
 
         Returns:
             {
@@ -1697,47 +1857,7 @@ class Plugin:
                 'uptime': int | None  # Seconds
             }
         """
-        connection_state = get_connection_state()
-
-        # Check if process is still running
-        if connection_state.status == ConnectionStatus.CONNECTED:
-            if not active_core_manager.is_running():
-                # Process died unexpectedly
-                process_id = connection_state.xray_process_id
-                connection_state.set_error(
-                    f"{_core_name(active_core_manager)} process terminated "
-                    "unexpectedly",
-                    ErrorCode.PROCESS_FAILED,
-                )
-
-                # Check if kill switch should be activated
-                kill_switch_pref = settings.getSetting("killSwitch", {})
-                if kill_switch_pref.get("enabled", False) and process_id:
-                    # Activate kill switch
-                    kill_result = await kill_switch.activate(process_id)
-                    if kill_result.get("success"):
-                        kill_switch_pref["isActive"] = True
-                        kill_switch_pref["activatedAt"] = int(time.time())
-                        connection_state.set_blocked()
-                        settings.setSetting("killSwitch", kill_switch_pref)
-                        settings.commit()
-                    else:
-                        # Fail loud: switch did not engage; traffic is not blocked.
-                        print(
-                            "Warning: kill switch failed to activate after "
-                            f"process death: {kill_result.get('error')}"
-                        )
-
-                # Cleanup TUN route if was active
-                tun_pref = settings.getSetting("tunMode", {})
-                if tun_pref.get("enabled", False):
-                    await tun_manager.remove_system_route()
-
-                # Cleanup
-                await active_core_manager.stop()
-
-        # Return current status
-        return connection_state.to_dict()
+        return get_connection_state().to_dict()
 
     # Kill Switch Management
     async def toggle_kill_switch(self, enabled: bool) -> Dict[str, Any]:
@@ -1753,34 +1873,36 @@ class Plugin:
                 'enabled': bool
             }
         """
-        try:
-            kill_switch_pref = settings.getSetting("killSwitch", {})
-            kill_switch_pref["enabled"] = enabled
+        async with self._get_connection_lock():
+            try:
+                kill_switch_pref = settings.getSetting("killSwitch", {})
+                kill_switch_pref["enabled"] = enabled
 
-            if enabled:
-                kill_switch_pref["lastEnabledAt"] = int(time.time())
-            else:
-                kill_switch_pref["lastDisabledAt"] = int(time.time())
-                # Deactivate if currently active
-                if kill_switch_pref.get("isActive", False):
-                    await kill_switch.deactivate()
-                    kill_switch_pref["isActive"] = False
-                    kill_switch_pref["deactivatedAt"] = int(time.time())
+                if enabled:
+                    kill_switch_pref["lastEnabledAt"] = int(time.time())
+                else:
+                    kill_switch_pref["lastDisabledAt"] = int(time.time())
+                    # Deactivate if currently active
+                    if kill_switch_pref.get("isActive", False):
+                        await self._stop_supervisor()
+                        await kill_switch.deactivate()
+                        kill_switch_pref["isActive"] = False
+                        kill_switch_pref["deactivatedAt"] = int(time.time())
 
-                    # Update connection state if blocked
-                    connection_state = get_connection_state()
-                    if connection_state.status == ConnectionStatus.BLOCKED:
-                        connection_state.set_disconnected()
+                        # Update connection state if blocked
+                        connection_state = get_connection_state()
+                        if connection_state.status == ConnectionStatus.BLOCKED:
+                            connection_state.set_disconnected()
 
-            settings.setSetting("killSwitch", kill_switch_pref)
-            settings.commit()
+                settings.setSetting("killSwitch", kill_switch_pref)
+                settings.commit()
 
-            return create_success_response({"enabled": enabled})
+                return create_success_response({"enabled": enabled})
 
-        except Exception as e:
-            return create_error_response(
-                ErrorCode.UNKNOWN_ERROR, f"Failed to toggle kill switch: {str(e)}"
-            )
+            except Exception as e:
+                return create_error_response(
+                    ErrorCode.UNKNOWN_ERROR, f"Failed to toggle kill switch: {str(e)}"
+                )
 
     async def get_kill_switch_status(self) -> Dict[str, Any]:
         """
@@ -1816,38 +1938,52 @@ class Plugin:
         """
         Manually deactivate kill switch (when user reconnects or disables).
 
+        Stops any active crash-recovery supervisor first so it cannot silently
+        reconnect after the user explicitly chooses to unblock traffic.
+
         Returns:
             {
                 'success': bool,
                 'error': str | None
             }
         """
-        try:
-            result = await kill_switch.deactivate()
+        await self._stop_supervisor()
+        async with self._get_connection_lock():
+            try:
+                await self._stop_supervisor()
+                result = await kill_switch.deactivate()
 
-            if result.get("success"):
-                kill_switch_pref = settings.getSetting("killSwitch", {})
-                kill_switch_pref["isActive"] = False
-                kill_switch_pref["deactivatedAt"] = int(time.time())
-                settings.setSetting("killSwitch", kill_switch_pref)
-                settings.commit()
+                if result.get("success"):
+                    kill_switch_pref = settings.getSetting("killSwitch", {})
+                    kill_switch_pref["isActive"] = False
+                    kill_switch_pref["deactivatedAt"] = int(time.time())
+                    settings.setSetting("killSwitch", kill_switch_pref)
 
-                # Update connection state if blocked
-                connection_state = get_connection_state()
-                if connection_state.status == ConnectionStatus.BLOCKED:
-                    connection_state.set_disconnected()
+                    # Update connection state if blocked
+                    connection_state = get_connection_state()
+                    if connection_state.status == ConnectionStatus.BLOCKED:
+                        connection_state.set_disconnected()
+                        settings.setSetting(
+                            "connectionState",
+                            {
+                                "status": "disconnected",
+                                "disconnectedAt": int(time.time()),
+                            },
+                        )
 
-                return create_success_response()
-            else:
+                    settings.commit()
+                    return create_success_response()
+                else:
+                    return create_error_response(
+                        ErrorCode.IPTABLES_FAILED,
+                        result.get("error", "Failed to deactivate kill switch"),
+                    )
+
+            except Exception as e:
                 return create_error_response(
-                    ErrorCode.IPTABLES_FAILED,
-                    result.get("error", "Failed to deactivate kill switch"),
+                    ErrorCode.UNKNOWN_ERROR,
+                    f"Failed to deactivate kill switch: {str(e)}",
                 )
-
-        except Exception as e:
-            return create_error_response(
-                ErrorCode.UNKNOWN_ERROR, f"Failed to deactivate kill switch: {str(e)}"
-            )
 
     # System Proxy Management
     async def toggle_system_proxy(self, enabled: bool) -> Dict[str, Any]:

@@ -93,9 +93,9 @@ def test_gives_up_after_exhausted_attempts():
     asyncio.run(scenario())
 
 
-def test_restart_exception_counts_as_failure():
+def test_restart_exception_counts_as_failure(capsys):
     async def scenario():
-        h = _Harness(restart_results=[RuntimeError("boom"), True])
+        h = _Harness(restart_results=[RuntimeError("secret-detail"), True])
         h.supervisor.start()
         h.crash()
         await h.settle()
@@ -103,6 +103,9 @@ def test_restart_exception_counts_as_failure():
         await h.supervisor.stop()
 
     asyncio.run(scenario())
+    out = capsys.readouterr().out
+    assert "RuntimeError" in out
+    assert "secret-detail" not in out
 
 
 def test_crash_loop_gives_up_without_endless_restarts():
