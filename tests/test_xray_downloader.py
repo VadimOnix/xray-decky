@@ -142,6 +142,9 @@ def test_download_stages_atomically_in_target_dir_and_writes_version_stamp(
 ) -> None:
     target = tmp_path / "bin"
     target.mkdir()
+    stale_stage = target / ".xray-stage-oldcrash"
+    stale_stage.mkdir()
+    (stale_stage / "partial").write_text("junk")
     existing_binary = target / xray_downloader.BINARY_NAME
     existing_binary.write_text("old-binary")
     os.chmod(existing_binary, 0o755)

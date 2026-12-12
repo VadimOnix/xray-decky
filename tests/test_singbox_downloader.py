@@ -113,6 +113,9 @@ def test_download_stages_atomically_and_writes_version_stamp(
 ) -> None:
     target = tmp_path / "install"
     target.mkdir()
+    stale_stage = target / ".singbox-stage-oldcrash"
+    stale_stage.mkdir()
+    (stale_stage / "partial").write_text("junk")
     existing = target / "sing-box"
     existing.write_text("old")
     os.chmod(existing, 0o755)
