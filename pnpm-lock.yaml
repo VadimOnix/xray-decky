@@ -14,9 +14,6 @@ importers:
       qrcode.react:
         specifier: ^4.1.0
         version: 4.2.0(react@19.3.1)
-      react-icons:
-        specifier: ^5.3.0
-        version: 5.5.0(react@19.3.1)
     devDependencies:
       '@decky/rollup':
         specifier: ^1.0.2
@@ -1739,11 +1736,6 @@ packages:
 
   queue-microtask@1.2.3:
     resolution: {integrity: sha512-NuaNSa6flKT5JaSYQzJok04JzTL1CA6aGhv5rfLW3PgqA+M2ChpZQnAC8h8i4ZFkBS8X5RqkDBHA7r4hej3K9A==}
-
-  react-icons@5.5.0:
-    resolution: {integrity: sha512-MEFcXdkP3dLo8uumGI5xN3lDFNsRtrjbOEKDLD7yv76v4wpnEq2Lt2qeHaQOr34I/wPN3s3+N08WkQ+CW37Xiw==}
-    peerDependencies:
-      react: '*'
 
   react-is@16.13.1:
     resolution: {integrity: sha512-24e6ynE2H+OKt4kqsOvNd8kBpV65zoxbA4BVsEOB3ARVWQki/DHzaUoC5KuON/BiccDaCCTZBuOcfZs70kR8bQ==}
@@ -3966,10 +3958,6 @@ snapshots:
       react: 19.3.1
 
   queue-microtask@1.2.3: {}
-
-  react-icons@5.5.0(react@19.3.1):
-    dependencies:
-      react: 19.3.1
 
   react-is@16.13.1: {}
 

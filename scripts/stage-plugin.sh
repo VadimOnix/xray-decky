@@ -34,13 +34,16 @@ fi
 
 mkdir -p "$DEST"
 
-# Frontend bundle + plugin metadata.
-cp -r dist "$DEST/"
+# Frontend bundle + plugin metadata (exclude sourcemaps from device/release builds).
+mkdir -p "$DEST/dist"
+cp -r dist/. "$DEST/dist/"
+find "$DEST/dist" -name '*.map' -delete
 cp package.json plugin.json main.py LICENSE "$DEST/"
 [ -f README.md ] && cp README.md "$DEST/"
 
 # Network recovery script (run manually if the Deck loses connectivity).
 cp defaults/recover.sh "$DEST/"
+chmod +x "$DEST/recover.sh"
 
 # Backend package: python sources (Decky CLI py_modules/ layout) and
 # pinned-version metadata (read at runtime by the self-heal downloader).

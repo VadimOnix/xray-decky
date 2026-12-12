@@ -1,6 +1,6 @@
 import { FC, useState } from 'react';
 import { ButtonItem } from '@decky/ui';
-import { FaUndoAlt } from 'react-icons/fa';
+import { FaUndoAlt } from './ui/icons';
 import { t } from '../utils/i18n';
 
 interface ResetConfigurationButtonProps {

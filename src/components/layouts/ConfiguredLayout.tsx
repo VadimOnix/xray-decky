@@ -1,8 +1,7 @@
 import type { CSSProperties } from 'react';
 import { FC, useState } from 'react';
 import { Focusable } from '@decky/ui';
-import { FaPlug, FaInfoCircle, FaSlidersH } from 'react-icons/fa';
-import type { IconType } from 'react-icons';
+import { FaPlug, FaInfoCircle, FaSlidersH, type IconType } from '../ui/icons';
 import { AdminPanelBlock } from '../AdminPanelBlock';
 import { ConfigSummaryCard } from '../ConfigSummaryCard';
 import { ConnectionToggle } from '../ConnectionToggle';

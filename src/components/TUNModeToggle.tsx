@@ -1,6 +1,6 @@
 import { FC, useState } from 'react';
 import { DialogButton, Field, Toggle } from '@decky/ui';
-import { FaShieldAlt } from 'react-icons/fa';
+import { FaShieldAlt } from './ui/icons';
 import { HelpPopover } from './ui/HelpPopover';
 import type { CheckPrivilegesResponse, ToggleTUNModeResponse } from '../services/api';
 import { t } from '../utils/i18n';

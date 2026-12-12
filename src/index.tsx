@@ -1,7 +1,7 @@
 import { definePlugin } from '@decky/api';
 import { handleResume } from './services/api';
 import { ErrorBoundary } from '@decky/ui';
-import { FaNetworkWired } from 'react-icons/fa';
+import { FaNetworkWired } from './components/ui/icons';
 import { useEffect, useRef, useState } from 'react';
 import { ConfiguredLayout } from './components/layouts/ConfiguredLayout';
 import { SetupLayout } from './components/layouts/SetupLayout';

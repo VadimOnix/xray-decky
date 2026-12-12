@@ -18,13 +18,32 @@ set -euo pipefail
 PLUGIN_DIR="${DECK_PLUGINS_DIR:-/home/deck/homebrew/plugins}/xray-decky"
 SUDOERS_FILE="/etc/sudoers.d/zzz-decky-restart"
 
+if [[ ! "$PLUGIN_DIR" =~ ^/[A-Za-z0-9._/-]+$ ]] || [[ "$PLUGIN_DIR" == *"/../"* || "$PLUGIN_DIR" == *"/.." ]]; then
+  echo "Error: PLUGIN_DIR contains characters unsafe for sudoers: ${PLUGIN_DIR}" >&2
+  exit 1
+fi
+
 RULES="deck ALL=(root) NOPASSWD: /usr/bin/chown -R deck\\:deck ${PLUGIN_DIR}
 deck ALL=(root) NOPASSWD: /usr/bin/systemctl restart plugin_loader"
 
-echo "Installing ${SUDOERS_FILE} (needs sudo password once)..."
-echo "$RULES" | sudo tee "$SUDOERS_FILE" > /dev/null
-sudo chmod 0440 "$SUDOERS_FILE"
-sudo visudo -c -f "$SUDOERS_FILE"
+TMP_SUDOERS="$(mktemp)"
+STAGE_SUDOERS="/etc/sudoers.d/.zzz-decky-restart.tmp.$$"
+cleanup() {
+  rm -f "${TMP_SUDOERS:-}" 2>/dev/null || true
+  if [[ -n "${STAGE_SUDOERS:-}" ]]; then
+    sudo -n rm -f "${STAGE_SUDOERS}" 2>/dev/null || true
+  fi
+}
+trap cleanup EXIT
+
+printf '%s\n' "$RULES" > "$TMP_SUDOERS"
+chmod 0440 "$TMP_SUDOERS"
+
+echo "Validating and installing ${SUDOERS_FILE} (needs sudo password once)..."
+sudo visudo -c -f "$TMP_SUDOERS"
+sudo install -o root -g root -m 0440 "$TMP_SUDOERS" "$STAGE_SUDOERS"
+sudo mv -f "$STAGE_SUDOERS" "$SUDOERS_FILE"
+STAGE_SUDOERS=""
 
 echo "✅ Passwordless sudo configured for chown + plugin_loader restart."
 echo "   Verify from your PC with:"
