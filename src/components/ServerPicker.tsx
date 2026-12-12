@@ -120,7 +120,7 @@ export const ServerPicker: FC<ServerPickerProps> = ({ refreshKey }) => {
             : await testProfilesLatency(profileId);
         if (!isMountedRef.current) return;
         if (!result.success) {
-          setError(result.error || t('servers.pingFailed'));
+          setError(t('servers.pingFailed'));
         }
       } catch {
         if (isMountedRef.current) {

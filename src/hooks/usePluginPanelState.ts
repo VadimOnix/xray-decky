@@ -22,6 +22,7 @@ import {
   type ToggleTUNModeResponse,
   type VLESSConfig,
 } from '../services/api';
+import { t } from '../utils/i18n';
 import { getValidationErrorMessage, validateVLESSURL } from '../utils/validation';
 import type {
   ConnectionConfigSummary,
@@ -246,7 +247,7 @@ export function usePluginPanelState(): PluginPanelState & PluginPanelActions {
       console.error('Failed to save config:', error);
       return {
         success: false,
-        error: 'Failed to save configuration',
+        error: t('common.netErr'),
       };
     }
   }, []);

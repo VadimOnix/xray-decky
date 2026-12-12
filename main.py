@@ -887,6 +887,8 @@ class Plugin:
                     xray_task = getattr(self, "_xray_ensure_task", None)
                     if xray_task is not None and not xray_task.done():
                         await asyncio.shield(xray_task)
+                    elif not os.path.exists(xray_manager.xray_binary_path):
+                        await self._ensure_xray_binary()
 
             async with self._get_connection_lock():
                 was_connected = (
@@ -1756,14 +1758,20 @@ class Plugin:
                                 )
                         else:
                             xray_task = getattr(self, "_xray_ensure_task", None)
-                            if xray_task is not None and not xray_task.done():
-                                async def _wait_xray() -> Any:
-                                    return await asyncio.shield(xray_task)
+                            xray_running = xray_task is not None and not xray_task.done()
+                            need_xray = xray_running or not os.path.exists(
+                                xray_manager.xray_binary_path
+                            )
+                            if need_xray:
+                                async def _ensure_or_wait_xray() -> Any:
+                                    if xray_running:
+                                        return await asyncio.shield(xray_task)
+                                    return await self._ensure_xray_binary()
 
-                                task = asyncio.create_task(_wait_xray())
+                                task = asyncio.create_task(_ensure_or_wait_xray())
                                 self._pending_binary_task = task
                                 try:
-                                    await task
+                                    ensure_result = await task
                                 except asyncio.CancelledError:
                                     current = asyncio.current_task()
                                     if current is not None and current.cancelling():
@@ -1783,6 +1791,24 @@ class Plugin:
                                         is task
                                     ):
                                         self._pending_binary_task = None
+
+                                if (
+                                    isinstance(ensure_result, dict)
+                                    and not ensure_result.get("success")
+                                    and not os.path.exists(xray_manager.xray_binary_path)
+                                ):
+                                    msg = (
+                                        "xray-core binary could not be downloaded: "
+                                        f"{ensure_result.get('error', 'unknown error')}. "
+                                        "Check the network connection and try again."
+                                    )
+                                    async with self._get_connection_lock():
+                                        connection_state.set_error(
+                                            msg, ErrorCode.PROCESS_FAILED
+                                        )
+                                    return create_error_response(
+                                        ErrorCode.PROCESS_FAILED, msg
+                                    )
 
                     async with self._get_connection_lock():
                         # If Disconnect or teardown ran while the download was

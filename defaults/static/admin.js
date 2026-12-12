@@ -697,6 +697,10 @@
     }
     return api('/api/v1/stats')
       .then(function (res) {
+        if (res.status === 401) {
+          handleUnauthorized(t('lock.expired'))
+          return
+        }
         if (res.status === 200 && res.data.success) {
           renderStats(res.data)
         }
@@ -857,6 +861,7 @@
           api('/api/v1/profiles/activate', {
             method: 'POST',
             body: JSON.stringify({ id: profile.id }),
+            timeoutMs: SLOW_TIMEOUT_MS,
           })
         ).then(function (res) {
           if (!res) return
@@ -879,6 +884,7 @@
       del.textContent = '✕'
       del.setAttribute('aria-label', t('servers.remove'))
       del.addEventListener('click', function () {
+        if (state.busy) return
         del.disabled = true
         api('/api/v1/profiles/remove', {
           method: 'POST',
@@ -948,6 +954,10 @@
   function fetchProfiles() {
     return api('/api/v1/profiles')
       .then(function (res) {
+        if (res.status === 401) {
+          handleUnauthorized(t('lock.expired'))
+          return
+        }
         if (res.status === 200 && res.data.success) {
           state.lastProfiles = {
             activeId: res.data.activeId,
@@ -1204,13 +1214,17 @@
 
   // ----- polling -----
 
+  function handleUnauthorized(message) {
+    stopPolling()
+    state.token = null
+    storageRemove('sessionStorage', TOKEN_KEY)
+    showLocked(message)
+  }
+
   function poll() {
     return api('/api/v1/status').then(function (res) {
       if (res.status === 401) {
-        stopPolling()
-        state.token = null
-        storageRemove('sessionStorage', TOKEN_KEY)
-        showLocked(t('lock.expired'))
+        handleUnauthorized(t('lock.expired'))
         return
       }
       if (res.status === 429) {
@@ -1277,6 +1291,7 @@
       api('/api/v1/connection', {
         method: 'POST',
         body: JSON.stringify({ enable: enable }),
+        timeoutMs: SLOW_TIMEOUT_MS,
       })
     ).then(function (res) {
       if (!res) return

@@ -661,4 +661,63 @@ def test_main_does_not_block_on_slow_xray_download(plugin_module, monkeypatch):
     asyncio.run(scenario())
 
 
+def test_connect_retries_xray_download_after_offline_boot_failure(
+    plugin_module, monkeypatch, tmp_path
+):
+    """
+    After an offline boot where _xray_ensure_task already finished with failure
+    and xray-core is still missing, toggle_connection(True) must retry
+    _ensure_xray_binary() outside _connection_lock and connect once recovered.
+    """
+    module = plugin_module
+    plugin = module.Plugin()
+
+    missing_path = tmp_path / "missing-xray-core"
+    module.xray_manager.xray_binary_path = str(missing_path)
+
+    attempts = 0
+
+    async def ensure_side_effect():
+        nonlocal attempts
+        attempts += 1
+        assert not plugin._get_connection_lock().locked()
+        if attempts == 1:
+            return {"success": False, "error": "offline at boot"}
+        # Second attempt succeeds once Wi-Fi is online and writes the binary.
+        missing_path.write_text("#!/bin/sh\n")
+        missing_path.chmod(0o755)
+        return {"success": True, "path": str(missing_path)}
+
+    monkeypatch.setattr(plugin, "_ensure_xray_binary", ensure_side_effect)
+    monkeypatch.setattr(plugin, "_start_import_server", AsyncMock())
+    monkeypatch.setattr(plugin, "_subscription_refresh_loop", AsyncMock())
+    monkeypatch.setattr(module.xray_manager, "generate_config", lambda *a: "/tmp/c.json")
+    monkeypatch.setattr(
+        module.xray_manager,
+        "start",
+        AsyncMock(return_value={"success": True, "processId": 4242}),
+    )
+    monkeypatch.setattr(plugin, "_start_supervisor", lambda *a: None)
+
+    async def scenario():
+        await plugin._main()
+        # Let the initial offline boot task complete and fail.
+        await plugin._xray_ensure_task
+        assert attempts == 1
+        assert not missing_path.exists()
+
+        # User hits Connect after Wi-Fi connects -> retries download & connects!
+        res = await plugin.toggle_connection(True)
+        assert res["success"] is True
+        assert res["status"] == "connected"
+        assert attempts == 2
+        assert missing_path.exists()
+
+        # Clean up background refresh task.
+        await plugin._cancel_task_attr("_refresh_task")
+
+    asyncio.run(scenario())
+
+
+
 

@@ -6,6 +6,7 @@ import { useEffect, useRef, useState } from 'react';
 import { ConfiguredLayout } from './components/layouts/ConfiguredLayout';
 import { SetupLayout } from './components/layouts/SetupLayout';
 import { usePluginPanelState } from './hooks/usePluginPanelState';
+import { t } from './utils/i18n';
 
 function Content() {
   const {
@@ -72,7 +73,7 @@ function Content() {
         setSaveError(result.error || 'Failed to save configuration');
       }
     } catch {
-      setSaveError('Failed to save configuration');
+      setSaveError(t('common.netErr'));
     } finally {
       setIsSaving(false);
     }

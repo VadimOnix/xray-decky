@@ -471,4 +471,71 @@ describe('polling lifecycle, rate limits, DOM semantics, and restricted storage'
     await flush();
     expect(booted.el('panel').hidden).toBe(false);
   });
+
+  it('gives /api/v1/connection and /api/v1/profiles/activate 60s timeout without aborting at 10s', async () => {
+    vi.useFakeTimers();
+    const dom = new JSDOM(adminHtml, {
+      url: 'https://192.168.1.5:8765/admin#token=slow-tok',
+      runScripts: 'outside-only',
+      pretendToBeVisual: true,
+    });
+    const { window } = dom;
+    const signals: Record<string, AbortSignal | undefined> = {};
+    const fetchMock = vi.fn(async (path: string, init?: { signal?: AbortSignal }) => {
+      signals[path] = init?.signal;
+      if (path === '/api/v1/connection' || path === '/api/v1/profiles/activate') {
+        return new Promise((_resolve, reject) => {
+          init?.signal?.addEventListener('abort', () => reject(new Error('AbortError')));
+        });
+      }
+      if (path === '/api/v1/profiles') {
+        return {
+          status: 200,
+          json: async () => ({
+            success: true,
+            activeId: 'p1',
+            profiles: [
+              { id: 'p1', name: 'A', protocol: 'vless', address: 'a', port: 443 },
+              { id: 'p2', name: 'B', protocol: 'hysteria2', address: 'b', port: 443 },
+            ],
+            subscription: null,
+          }),
+        };
+      }
+      return {
+        status: 200,
+        json: async () => ({
+          success: true,
+          connection: { status: 'disconnected' },
+          config: { address: 'a' },
+          tun: { enabled: false, hasPrivileges: false },
+          killSwitch: { enabled: false, isActive: false },
+        }),
+      };
+    });
+    (window as unknown as { fetch: unknown }).fetch = fetchMock;
+    window.eval(adminJs);
+    booted = {
+      dom,
+      doc: window.document,
+      fetchMock,
+      el: (id: string) => window.document.getElementById(id)!,
+    };
+
+    await flush();
+    booted.el('connect-btn').click();
+    const selectBtns = booted.doc.querySelectorAll<HTMLButtonElement>('.server-select');
+    selectBtns[1].click();
+    await flush();
+
+    // Advance 15 seconds: neither slow endpoint may abort at the 10s default!
+    await vi.advanceTimersByTimeAsync(15000);
+    expect(signals['/api/v1/connection']?.aborted).toBe(false);
+    expect(signals['/api/v1/profiles/activate']?.aborted).toBe(false);
+
+    // Advance past 60 seconds total: both MUST abort cleanly.
+    await vi.advanceTimersByTimeAsync(50000);
+    expect(signals['/api/v1/connection']?.aborted).toBe(true);
+    expect(signals['/api/v1/profiles/activate']?.aborted).toBe(true);
+  });
 });
