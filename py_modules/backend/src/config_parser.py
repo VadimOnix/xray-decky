@@ -374,6 +374,8 @@ def _parse_ss(url: str) -> Optional[Dict[str, Any]]:
             return None
         method, password = userinfo.split(":", 1)
         host, port_str = hostport.rsplit(":", 1)
+        if host.startswith("[") and host.endswith("]"):
+            host = host[1:-1]
         try:
             port = int(port_str)
         except ValueError:
@@ -818,8 +820,16 @@ def validate_share_link(url: str) -> Tuple[bool, Optional[str]]:
             return False, reason
         return True, None
 
-    if parse_subscription(url):
-        return True, None
+    sub_nodes = parse_subscription(url)
+    if sub_nodes:
+        first_reason = None
+        for node in sub_nodes:
+            reason = core_rejection_reason(node)
+            if reason is None:
+                return True, None
+            if first_reason is None:
+                first_reason = reason
+        return False, first_reason
 
     if "://" in url:
         scheme = url.split("://", 1)[0].lower()

@@ -120,7 +120,8 @@ label {
   border-radius: 0 6px 6px 0;
 }
 
-input[type="text"] {
+input[type="text"],
+input[type="password"] {
   flex: 1;
   min-width: 0;
   padding: 12px 14px;
@@ -133,13 +134,45 @@ input[type="text"] {
   appearance: none;
 }
 
-input[type="text"]:focus {
+input[type="text"]:focus,
+input[type="password"]:focus {
   outline: none;
   border-color: var(--accent);
 }
 
+input:focus-visible,
+button:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}
+
 input::placeholder {
   color: var(--text-dim);
+}
+
+.token-section {
+  background: var(--bg-card);
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  padding: 16px;
+  margin-bottom: 16px;
+}
+
+.token-section h2 {
+  margin: 0 0 8px;
+  font-size: 1.1rem;
+  font-weight: 600;
+  color: var(--text);
+}
+
+.token-form {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.token-form input[type="password"] {
+  width: 100%;
 }
 
 .btn {

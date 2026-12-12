@@ -247,6 +247,10 @@ class KillSwitch:
             await self._run(cmd, ["-F", CHAIN])
             await self._run(cmd, ["-X", CHAIN])
 
+    async def is_chain_hooked(self) -> bool:
+        """True if the kill-switch firewall chain is currently hooked into OUTPUT."""
+        return await self._chain_still_hooked()
+
     async def _chain_still_hooked(self) -> bool:
         """True if the OUTPUT->CHAIN jump still exists on any present family."""
         for cmd in (_IPV4, _IPV6):

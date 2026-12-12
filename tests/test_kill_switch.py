@@ -194,3 +194,12 @@ def test_double_activate_updates_pid():
         result = asyncio.run(ks.activate(9999))
     assert result["success"] is True
     assert ks.xray_process_id == 9999
+
+
+def test_is_chain_hooked_exposes_hook_state():
+    ks = KillSwitch()
+    with _patch(_Recorder(hooked=True)):
+        assert asyncio.run(ks.is_chain_hooked()) is True
+    with _patch(_Recorder(hooked=False)):
+        assert asyncio.run(ks.is_chain_hooked()) is False
+

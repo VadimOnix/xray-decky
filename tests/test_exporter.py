@@ -151,3 +151,44 @@ def test_cert_pinning_params_are_exported():
     link = profile_to_share_link(profile)
     assert f"pcs={pin}" in link
     assert "vcn=a.example.com" in link
+
+
+def test_ipv6_roundtrip_all_protocols():
+    v6 = "2001:db8::1"
+    url_links = [
+        f"vless://{UUID}@[{v6}]:443?type=tcp&security=tls&sni=v6.example.com#V6",
+        f"trojan://s3cr3t@[{v6}]:443?type=tcp&security=tls&sni=v6.example.com#V6",
+        f"ss://aes-256-gcm:sspw@[{v6}]:8388#V6",
+        f"socks://alice:pw@[{v6}]:1080#V6",
+        f"hysteria2://hy2pw@[{v6}]:443?sni=v6.example.com#V6",
+        f"tuic://{UUID}:tuicpw@[{v6}]:443?sni=v6.example.com#V6",
+    ]
+    for link in url_links:
+        p1 = parse_share_link(link)
+        assert p1 is not None and p1["address"] == v6
+        exported = profile_to_share_link(p1)
+        assert f"[{v6}]" in exported, f"expected bracketed IPv6 in {exported}"
+        assert parse_share_link(exported) == p1
+
+    # VMess JSON keeps bare unbracketed IPv6 in "add".
+    vmess = {
+        "v": "2",
+        "ps": "V6 VMess",
+        "add": v6,
+        "port": "443",
+        "id": UUID,
+        "aid": "0",
+        "scy": "auto",
+        "net": "tcp",
+        "type": "none",
+        "tls": "tls",
+        "sni": "v6.example.com",
+    }
+    vmess_link = "vmess://" + base64.b64encode(json.dumps(vmess).encode()).decode()
+    p1 = parse_share_link(vmess_link)
+    assert p1 is not None and p1["address"] == v6
+    exported = profile_to_share_link(p1)
+    decoded = json.loads(base64.b64decode(exported[len("vmess://"):]).decode())
+    assert decoded["add"] == v6
+    assert parse_share_link(exported) == p1
+

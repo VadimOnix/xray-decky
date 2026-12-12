@@ -15,7 +15,7 @@ from typing import Any, Dict, List, Optional, Tuple
 import aiohttp
 
 from backend.src import singbox_downloader, xray_downloader
-from backend.src.net_env import client_ssl_context
+from backend.src.net_env import client_ssl_context, read_capped
 
 _RELEASE_API = "https://api.github.com/repos/{repo}/releases/latest"
 _REQUEST_TIMEOUT = 10
@@ -97,7 +97,7 @@ async def _fetch_latest_tag(
         ) as resp:
             if resp.status != 200:
                 return None
-            raw = await resp.content.read(_MAX_BODY_BYTES + 1)
+            raw = await read_capped(resp.content, _MAX_BODY_BYTES)
             if len(raw) > _MAX_BODY_BYTES:
                 return None
             data = json.loads(raw.decode("utf-8", "replace"))

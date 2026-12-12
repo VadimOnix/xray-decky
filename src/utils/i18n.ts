@@ -111,6 +111,7 @@ const en: Dict = {
   'qr.loading': 'Loading import address…',
   'qr.desc': 'Scan with your phone or open the link below to import your proxy configuration.',
   'qr.importUrl': 'Import URL',
+  'qr.token': 'Import token',
   'qr.helpLan': 'Help: LAN address',
 
   'admin.title': 'Admin panel',
@@ -264,6 +265,7 @@ const ru: Dict = {
   'qr.loading': 'Загрузка адреса импорта…',
   'qr.desc': 'Отсканируйте телефоном или откройте ссылку ниже, чтобы импортировать конфигурацию.',
   'qr.importUrl': 'Ссылка импорта',
+  'qr.token': 'Токен импорта',
   'qr.helpLan': 'Справка: адрес в сети',
 
   'admin.title': 'Панель управления',

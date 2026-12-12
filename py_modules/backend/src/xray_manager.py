@@ -6,11 +6,14 @@ Generates xray-core configuration files from VLESSConfig.
 """
 
 import asyncio
-import json
 import os
-import tempfile
 from typing import Dict, Any, Optional
 
+from .core_process import (
+    PipeDrainer,
+    remove_config_file,
+    write_private_config,
+)
 from .stats import API_PORT
 
 
@@ -36,6 +39,8 @@ class XrayManager:
         self.process: Optional[asyncio.subprocess.Process] = None
         self.config_file: Optional[str] = None
         self.process_id: Optional[int] = None
+        self._stdout_drainer: Optional[PipeDrainer] = None
+        self._stderr_drainer: Optional[PipeDrainer] = None
 
     def generate_config(
         self,
@@ -54,19 +59,14 @@ class XrayManager:
         Returns:
             Path to generated config file
         """
-        # Create temporary config file
-        config_dir = tempfile.gettempdir()
-        config_file = os.path.join(config_dir, f"xray-config-{os.getpid()}.json")
+        if self.config_file and not self.is_running():
+            remove_config_file(self.config_file)
+            self.config_file = None
 
-        # Generate xray-core config
         xray_config = self._build_xray_config(
             vless_config, tun_mode, outbound_interface
         )
-
-        # Write config file
-        with open(config_file, "w") as f:
-            json.dump(xray_config, f, indent=2)
-
+        config_file = write_private_config("xray", xray_config)
         self.config_file = config_file
         return config_file
 
@@ -353,6 +353,26 @@ class XrayManager:
 
         return config
 
+    async def _cleanup_drainers(self) -> None:
+        drainers = [
+            d for d in (self._stdout_drainer, self._stderr_drainer) if d is not None
+        ]
+        self._stdout_drainer = None
+        self._stderr_drainer = None
+        if drainers:
+            await asyncio.gather(
+                *(d.cancel() for d in drainers), return_exceptions=True
+            )
+
+    async def _cleanup_failed_start(self, config_file: Optional[str]) -> None:
+        await self._cleanup_drainers()
+        remove_config_file(config_file)
+        if self.config_file and self.config_file != config_file:
+            remove_config_file(self.config_file)
+        self.process = None
+        self.process_id = None
+        self.config_file = None
+
     async def start(self, config_file: str) -> Dict[str, Any]:
         """
         Start xray-core process with given config file.
@@ -366,6 +386,7 @@ class XrayManager:
         try:
             # Check if binary exists
             if not os.path.exists(self.xray_binary_path):
+                await self._cleanup_failed_start(config_file)
                 return {
                     "success": False,
                     "error": f"xray-core binary not found at {self.xray_binary_path}",
@@ -374,6 +395,7 @@ class XrayManager:
 
             # Check if binary is executable
             if not os.access(self.xray_binary_path, os.X_OK):
+                await self._cleanup_failed_start(config_file)
                 return {
                     "success": False,
                     "error": f"xray-core binary is not executable: {self.xray_binary_path}",
@@ -391,19 +413,28 @@ class XrayManager:
 
             self.process_id = self.process.pid
             self.config_file = config_file
+            self._stdout_drainer = PipeDrainer(self.process.stdout)
+            self._stderr_drainer = PipeDrainer(self.process.stderr)
 
-            # Wait a moment to check if process started successfully
-            await asyncio.sleep(0.5)
+            # Fail fast on immediate crash while giving a healthy core 0.5 s.
+            try:
+                await asyncio.wait_for(self.process.wait(), timeout=0.5)
+            except asyncio.TimeoutError:
+                pass
 
             if self.process.returncode is not None:
                 # Process exited immediately (error)
                 # xray-core outputs startup errors to stdout (not stderr),
-                # so read both streams to capture the actual error message.
-                stderr = await self.process.stderr.read()
-                stdout = await self.process.stdout.read()
-                stderr_text = stderr.decode("utf-8", errors="ignore").strip() if stderr else ""
-                stdout_text = stdout.decode("utf-8", errors="ignore").strip() if stdout else ""
+                # so drain both streams to capture the actual error message.
+                await asyncio.gather(
+                    self._stdout_drainer.finish(timeout=1.0),
+                    self._stderr_drainer.finish(timeout=1.0),
+                    return_exceptions=True,
+                )
+                stderr_text = self._stderr_drainer.text()
+                stdout_text = self._stdout_drainer.text()
                 error_msg = stderr_text or stdout_text or "Unknown error"
+                await self._cleanup_failed_start(config_file)
                 return {
                     "success": False,
                     "error": f"xray-core process failed to start: {error_msg}",
@@ -412,7 +443,21 @@ class XrayManager:
 
             return {"success": True, "processId": self.process_id}
 
+        except asyncio.CancelledError:
+            proc = self.process
+            if proc is not None and proc.returncode is None:
+                try:
+                    proc.kill()
+                except ProcessLookupError:
+                    pass
+                try:
+                    await proc.wait()
+                except Exception:
+                    pass
+            await self._cleanup_failed_start(config_file)
+            raise
         except Exception as e:
+            await self._cleanup_failed_start(config_file)
             return {
                 "success": False,
                 "error": f"Failed to start xray-core: {str(e)}",
@@ -421,13 +466,17 @@ class XrayManager:
 
     async def stop(self) -> Dict[str, Any]:
         """
-        Stop xray-core process.
+        Stop xray-core process, cancel pipe drainers, and remove config file.
 
         Returns:
             Dictionary with success status
         """
         try:
             if self.process is None:
+                await self._cleanup_drainers()
+                remove_config_file(self.config_file)
+                self.config_file = None
+                self.process_id = None
                 return {"success": True, "message": "No process running"}
 
             # Terminate process (it may already have exited, e.g. after a
@@ -448,12 +497,8 @@ class XrayManager:
                     pass
                 await self.process.wait()
 
-            # Cleanup config file
-            if self.config_file and os.path.exists(self.config_file):
-                try:
-                    os.remove(self.config_file)
-                except Exception:
-                    pass  # Ignore cleanup errors
+            await self._cleanup_drainers()
+            remove_config_file(self.config_file)
 
             self.process = None
             self.process_id = None

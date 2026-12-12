@@ -434,17 +434,31 @@
   // ----- token handling -----
 
   function loadToken() {
-    var params = new URLSearchParams(window.location.search)
-    var fromUrl = params.get('token')
+    var searchParams = new URLSearchParams(window.location.search)
+    var hashParams = new URLSearchParams((window.location.hash || '').replace(/^#/, ''))
+    var fromHash = hashParams.get('token')
+    var fromSearch = searchParams.get('token')
+    var fromUrl = fromHash || fromSearch
     if (fromUrl) {
-      sessionStorage.setItem(TOKEN_KEY, fromUrl)
-      // Strip the token from the address bar / browser history.
-      params.delete('token')
-      var clean =
-        window.location.pathname + (params.toString() ? '?' + params.toString() : '')
+      try {
+        sessionStorage.setItem(TOKEN_KEY, fromUrl)
+      } catch {
+        // Ignore restricted storage errors.
+      }
+      // Strip the token from both search and hash before it persists in history.
+      searchParams.delete('token')
+      hashParams.delete('token')
+      var cleanSearch = searchParams.toString() ? '?' + searchParams.toString() : ''
+      var cleanHash = hashParams.toString() ? '#' + hashParams.toString() : ''
+      var clean = window.location.pathname + cleanSearch + cleanHash
       window.history.replaceState(null, '', clean)
+      return fromUrl
     }
-    return sessionStorage.getItem(TOKEN_KEY)
+    try {
+      return sessionStorage.getItem(TOKEN_KEY)
+    } catch {
+      return null
+    }
   }
 
   function showLocked(message) {
@@ -942,7 +956,8 @@
   // ----- export -----
 
   function hideExport() {
-    // Clear the revealed credentials off-screen when collapsing.
+    // Clear the revealed credentials off-screen and out of JS memory when collapsing.
+    state.lastExport = null
     state.exportShown = false
     els.exportText.value = ''
     els.exportResult.hidden = true

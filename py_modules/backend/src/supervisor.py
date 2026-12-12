@@ -103,7 +103,11 @@ class XraySupervisor:
                 await asyncio.sleep(delay)
                 try:
                     ok = await self._restart()
-                except Exception:
+                except Exception as e:
+                    print(
+                        "Xray Decky Plugin: supervisor restart attempt "
+                        f"{attempt} failed: {type(e).__name__}"
+                    )
                     ok = False
                 if ok:
                     recovered = True

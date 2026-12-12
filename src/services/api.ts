@@ -124,6 +124,8 @@ export interface SystemProxyStatusResponse {
 export interface ImportServerUrlResponse {
   baseUrl: string;
   path: string;
+  token?: string;
+  allowLan?: boolean;
 }
 
 export interface AdminPanelUrlResponse {

@@ -182,4 +182,82 @@ describe('pairing via the QR token', () => {
     booted = boot('?token=abc&keep=1');
     expect(booted.dom.window.location.search).toBe('?keep=1');
   });
+
+  it('reads #token= fragment first and strips it while keeping query and other hash params', async () => {
+    booted = boot('?keep=1#token=hash-secret&tab=servers');
+    const { window } = booted.dom;
+
+    expect(window.sessionStorage.getItem('xray-decky-admin-token')).toBe('hash-secret');
+    expect(window.location.search).toBe('?keep=1');
+    expect(window.location.hash).toBe('#tab=servers');
+    await flush();
+    const headers = booted.fetchMock.mock.calls.map(
+      (call) => (call[1] as { headers: Record<string, string> })?.headers?.['X-Admin-Token']
+    );
+    expect(headers.every((value) => value === 'hash-secret')).toBe(true);
+  });
+
+  it('strips bare #token= fragment completely', () => {
+    booted = boot('#token=hash-only');
+    const { window } = booted.dom;
+
+    expect(window.sessionStorage.getItem('xray-decky-admin-token')).toBe('hash-only');
+    expect(window.location.hash).toBe('');
+    expect(window.location.search).toBe('');
+  });
+
+  it('clears cached exported credentials when hiding the export panel', async () => {
+    const dom = new JSDOM(adminHtml, {
+      url: 'https://192.168.1.5:8765/admin#token=exp-tok',
+      runScripts: 'outside-only',
+      pretendToBeVisual: true,
+    });
+    const { window } = dom;
+    const writeText = vi.fn(async () => {});
+    Object.defineProperty(window.navigator, 'clipboard', {
+      value: { writeText },
+      configurable: true,
+    });
+    const fetchMock = vi.fn(async (path: string) => {
+      if (path === '/api/v1/export') {
+        return {
+          status: 200,
+          json: async () => ({
+            success: true,
+            count: 1,
+            links: [{ id: 'p1', name: 'A', protocol: 'trojan', link: 'trojan://s3cr3t@a:443' }],
+            subscription: 'dHJvamFuOi8v',
+          }),
+        };
+      }
+      return { status: 200, json: async () => ({ success: true }) };
+    });
+    (window as unknown as { fetch: unknown }).fetch = fetchMock;
+    window.eval(adminJs);
+    booted = {
+      dom,
+      doc: window.document,
+      fetchMock,
+      el: (id: string) => {
+        const node = window.document.getElementById(id);
+        if (!node) throw new Error(`#${id} missing`);
+        return node;
+      },
+    };
+    await flush();
+
+    // Reveal export
+    booted.el('export-btn').click();
+    await flush();
+    expect((booted.el('export-text') as HTMLTextAreaElement).value).toContain('trojan://s3cr3t');
+
+    // Hide export -> must clear DOM value AND in-memory state.lastExport
+    booted.el('export-btn').click();
+    expect((booted.el('export-text') as HTMLTextAreaElement).value).toBe('');
+
+    // Clicking copy after hide must NOT copy stale credentials.
+    booted.el('export-copy-links').click();
+    booted.el('export-copy-sub').click();
+    expect(writeText).not.toHaveBeenCalled();
+  });
 });

@@ -561,3 +561,27 @@ def test_vmess_and_socks_without_tls_are_unaffected():
         {"protocol": "socks", "address": "example.com", "security": "none"},
     ):
         assert core_rejection_reason(profile) is None
+
+
+def test_legacy_ss_with_bracketed_ipv6_parses_cleanly():
+    raw = base64.b64encode(b"aes-256-gcm:pw@[2001:db8::1]:8388").decode()
+    profile = parse_share_link(f"ss://{raw}#V6SS")
+    assert profile is not None
+    assert profile["protocol"] == "shadowsocks"
+    assert profile["address"] == "2001:db8::1"
+    assert profile["port"] == 8388
+
+
+def test_validate_share_link_checks_core_rejection_on_base64_subscription():
+    bad_vless = f"vless://{UUID_V4}@example.com:443?type=tcp&security=none#Bad"
+    good_vless = f"vless://{UUID_V4}@example.com:443?type=tcp&security=tls#Good"
+
+    # All nodes rejected -> (False, reason)
+    ok, err = validate_share_link(_b64(bad_vless))
+    assert ok is False
+    assert err and "VLESS" in err
+
+    # Mixed subscription -> (True, None) because at least one node is compatible
+    ok_mixed, err_mixed = validate_share_link(_b64(f"{bad_vless}\n{good_vless}"))
+    assert (ok_mixed, err_mixed) == (True, None)
+

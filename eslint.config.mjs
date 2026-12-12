@@ -19,8 +19,11 @@ export default [
       globals: {
         window: 'readonly',
         document: 'readonly',
+        navigator: 'readonly',
         fetch: 'readonly',
         sessionStorage: 'readonly',
+        localStorage: 'readonly',
+        URL: 'readonly',
         URLSearchParams: 'readonly',
         setTimeout: 'readonly',
         clearTimeout: 'readonly',
