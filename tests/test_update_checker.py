@@ -90,3 +90,52 @@ def test_check_updates_skips_plugin_when_version_unknown(monkeypatch):
     result = asyncio.run(update_checker.check_updates(session=object()))
 
     assert all(c["kind"] == "core" for c in result)
+
+
+def test_fetch_latest_tag_reads_multi_chunk_and_caps_oversize():
+    class _ChunkedContent:
+        def __init__(self, chunks):
+            self._chunks = list(chunks)
+
+        async def read(self, n):
+            if not self._chunks:
+                return b""
+            chunk = self._chunks.pop(0)
+            if len(chunk) > n:
+                self._chunks.insert(0, chunk[n:])
+                chunk = chunk[:n]
+            return chunk
+
+    class _Resp:
+        def __init__(self, chunks, status=200):
+            self.status = status
+            self.content = _ChunkedContent(chunks)
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *args):
+            return False
+
+    class _Session:
+        def __init__(self, chunks):
+            self._chunks = chunks
+
+        def get(self, *_args, **_kwargs):
+            return _Resp(self._chunks)
+
+    # Multi-chunk JSON must be joined completely, not truncated at chunk 1.
+    tag = asyncio.run(
+        update_checker._fetch_latest_tag(
+            _Session([b'{"tag_', b'name": "v2.5.0"}']), "o/r"
+        )
+    )
+    assert tag == "v2.5.0"
+
+    # Oversized chunked body must return None without reading past the cap.
+    big = [b"x" * 256 * 1024] * 8
+    oversized = asyncio.run(
+        update_checker._fetch_latest_tag(_Session(big), "o/r")
+    )
+    assert oversized is None
+

@@ -28,7 +28,7 @@ of that fix, plus the client-side CA pinning that in-process aiohttp needs.
 import os
 import ssl
 from functools import lru_cache
-from typing import Dict, Mapping, Optional
+from typing import Any, Dict, Mapping, Optional
 
 # Variables the Decky/PyInstaller sandbox exports that redirect a child process
 # (or this one) at the bundle's libraries and CA material instead of the
@@ -91,3 +91,23 @@ def client_ssl_context() -> ssl.SSLContext:
             # Keep the default trust material rather than failing the request.
             print(f"Xray Decky Plugin: could not load {bundle}: {type(e).__name__}")
     return context
+
+
+async def read_capped(stream: Any, max_bytes: int) -> bytes:
+    """
+    Read up to ``max_bytes + 1`` bytes from an async stream (aiohttp or subprocess).
+
+    ``StreamReader.read(n)`` returns whatever is buffered at the time — not n
+    bytes — so a single call truncates any body that arrives in more than one
+    chunk. Read until EOF, stopping one byte past the cap so the caller can
+    still tell an oversized body from an exact fit.
+    """
+    chunks = []
+    total = 0
+    while total <= max_bytes:
+        chunk = await stream.read(max_bytes + 1 - total)
+        if not chunk:
+            break
+        chunks.append(chunk)
+        total += len(chunk)
+    return b"".join(chunks)

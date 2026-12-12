@@ -107,6 +107,12 @@ def _transport(outbound: Dict[str, Any]) -> Tuple[str, Dict[str, str]]:
     return "tcp", params
 
 
+def _format_uri_host(host: str) -> str:
+    """Wrap literal IPv6 addresses in brackets for URI authority components."""
+    bare = host.strip("[]")
+    return f"[{bare}]" if ":" in bare else bare
+
+
 def _endpoint(outbound: Dict[str, Any]):
     """Return (server, port) if both are present, else None."""
     server = outbound.get("server")
@@ -129,7 +135,10 @@ def _vless_link(outbound: Dict[str, Any]) -> Optional[str]:
     if outbound.get("flow"):
         params["flow"] = str(outbound["flow"])
     query = urllib.parse.urlencode({k: v for k, v in params.items() if v})
-    return f"vless://{_q(uuid)}@{server}:{port}?{query}{_frag(outbound.get('tag'))}"
+    return (
+        f"vless://{_q(uuid)}@{_format_uri_host(server)}:{port}"
+        f"?{query}{_frag(outbound.get('tag'))}"
+    )
 
 
 def _trojan_link(outbound: Dict[str, Any]) -> Optional[str]:
@@ -143,7 +152,10 @@ def _trojan_link(outbound: Dict[str, Any]) -> Optional[str]:
     params["type"] = network
     params["security"] = _tls_security(outbound) or "tls"
     query = urllib.parse.urlencode({k: v for k, v in params.items() if v})
-    return f"trojan://{_q(password)}@{server}:{port}?{query}{_frag(outbound.get('tag'))}"
+    return (
+        f"trojan://{_q(password)}@{_format_uri_host(server)}:{port}"
+        f"?{query}{_frag(outbound.get('tag'))}"
+    )
 
 
 def _shadowsocks_link(outbound: Dict[str, Any]) -> Optional[str]:
@@ -155,7 +167,7 @@ def _shadowsocks_link(outbound: Dict[str, Any]) -> Optional[str]:
     server, port = endpoint
     # SIP002 "method:password" userinfo form (parsed directly, no base64).
     userinfo = f"{_q(method)}:{_q(password)}"
-    return f"ss://{userinfo}@{server}:{port}{_frag(outbound.get('tag'))}"
+    return f"ss://{userinfo}@{_format_uri_host(server)}:{port}{_frag(outbound.get('tag'))}"
 
 
 def _vmess_link(outbound: Dict[str, Any]) -> Optional[str]:
@@ -170,7 +182,8 @@ def _vmess_link(outbound: Dict[str, Any]) -> Optional[str]:
     vmess: Dict[str, Any] = {
         "v": "2",
         "ps": str(outbound.get("tag") or ""),
-        "add": server,
+        # VMess encodes JSON (not a URI authority); keep bare unbracketed IPv6.
+        "add": server.strip("[]"),
         "port": str(port),
         "id": str(uuid),
         "aid": str(outbound.get("alter_id") or 0),
@@ -203,7 +216,10 @@ def _hysteria2_link(outbound: Dict[str, Any]) -> Optional[str]:
             params["obfs-password"] = str(obfs["password"])
     query = urllib.parse.urlencode({k: v for k, v in params.items() if v})
     suffix = f"?{query}" if query else ""
-    return f"hysteria2://{_q(password)}@{server}:{port}{suffix}{_frag(outbound.get('tag'))}"
+    return (
+        f"hysteria2://{_q(password)}@{_format_uri_host(server)}:{port}"
+        f"{suffix}{_frag(outbound.get('tag'))}"
+    )
 
 
 def _tuic_link(outbound: Dict[str, Any]) -> Optional[str]:
@@ -221,7 +237,7 @@ def _tuic_link(outbound: Dict[str, Any]) -> Optional[str]:
     query = urllib.parse.urlencode({k: v for k, v in params.items() if v})
     suffix = f"?{query}" if query else ""
     return (
-        f"tuic://{_q(uuid)}:{_q(password)}@{server}:{port}"
+        f"tuic://{_q(uuid)}:{_q(password)}@{_format_uri_host(server)}:{port}"
         f"{suffix}{_frag(outbound.get('tag'))}"
     )
 

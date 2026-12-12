@@ -103,6 +103,12 @@ def _reality_query(profile: Dict[str, Any]) -> Dict[str, str]:
     return query
 
 
+def _format_uri_host(host: str) -> str:
+    """Wrap literal IPv6 addresses in brackets for URI authority components."""
+    bare = host.strip("[]")
+    return f"[{bare}]" if ":" in bare else bare
+
+
 def _endpoint(profile: Dict[str, Any]):
     address = profile.get("address")
     port = profile.get("port")
@@ -134,7 +140,10 @@ def _vless_link(profile: Dict[str, Any]) -> Optional[str]:
         query.update(_tls_query(profile))
     elif security == "reality":
         query.update(_reality_query(profile))
-    return f"vless://{_q(uuid)}@{host}:{port}?{_encode_query(query)}{_frag(profile)}"
+    return (
+        f"vless://{_q(uuid)}@{_format_uri_host(host)}:{port}"
+        f"?{_encode_query(query)}{_frag(profile)}"
+    )
 
 
 def _trojan_link(profile: Dict[str, Any]) -> Optional[str]:
@@ -144,13 +153,19 @@ def _trojan_link(profile: Dict[str, Any]) -> Optional[str]:
         return None
     host, port = endpoint
     security = profile.get("security", "tls")
-    query: Dict[str, str] = {"type": profile.get("network", "tcp"), "security": security}
+    query: Dict[str, str] = {
+        "type": profile.get("network", "tcp"),
+        "security": security,
+    }
     query.update(_transport_query(profile))
     if security == "tls":
         query.update(_tls_query(profile))
     elif security == "reality":
         query.update(_reality_query(profile))
-    return f"trojan://{_q(password)}@{host}:{port}?{_encode_query(query)}{_frag(profile)}"
+    return (
+        f"trojan://{_q(password)}@{_format_uri_host(host)}:{port}"
+        f"?{_encode_query(query)}{_frag(profile)}"
+    )
 
 
 def _shadowsocks_link(profile: Dict[str, Any]) -> Optional[str]:
@@ -161,7 +176,7 @@ def _shadowsocks_link(profile: Dict[str, Any]) -> Optional[str]:
         return None
     host, port = endpoint
     userinfo = f"{_q(method)}:{_q(password)}"
-    return f"ss://{userinfo}@{host}:{port}{_frag(profile)}"
+    return f"ss://{userinfo}@{_format_uri_host(host)}:{port}{_frag(profile)}"
 
 
 def _socks_link(profile: Dict[str, Any]) -> Optional[str]:
@@ -177,7 +192,7 @@ def _socks_link(profile: Dict[str, Any]) -> Optional[str]:
         if password:
             userinfo += f":{_q(password)}"
         userinfo += "@"
-    return f"socks://{userinfo}{host}:{port}{_frag(profile)}"
+    return f"socks://{userinfo}{_format_uri_host(host)}:{port}{_frag(profile)}"
 
 
 def _vmess_link(profile: Dict[str, Any]) -> Optional[str]:
@@ -193,7 +208,8 @@ def _vmess_link(profile: Dict[str, Any]) -> Optional[str]:
     vmess: Dict[str, Any] = {
         "v": "2",
         "ps": str(profile.get("name") or ""),
-        "add": host,
+        # VMess encodes JSON (not a URI authority); keep bare unbracketed IPv6.
+        "add": host.strip("[]"),
         "port": str(port),
         "id": str(uuid),
         "aid": str(profile.get("alterId") or 0),
@@ -237,7 +253,10 @@ def _hysteria2_link(profile: Dict[str, Any]) -> Optional[str]:
             query["obfs-password"] = str(profile["obfsPassword"])
     encoded = _encode_query(query)
     suffix = f"?{encoded}" if encoded else ""
-    return f"hysteria2://{_q(password)}@{host}:{port}{suffix}{_frag(profile)}"
+    return (
+        f"hysteria2://{_q(password)}@{_format_uri_host(host)}:{port}"
+        f"{suffix}{_frag(profile)}"
+    )
 
 
 def _tuic_link(profile: Dict[str, Any]) -> Optional[str]:
@@ -263,7 +282,10 @@ def _tuic_link(profile: Dict[str, Any]) -> Optional[str]:
             query["allow_insecure"] = "1"
     encoded = _encode_query(query)
     suffix = f"?{encoded}" if encoded else ""
-    return f"tuic://{_q(uuid)}:{_q(password)}@{host}:{port}{suffix}{_frag(profile)}"
+    return (
+        f"tuic://{_q(uuid)}:{_q(password)}@{_format_uri_host(host)}:{port}"
+        f"{suffix}{_frag(profile)}"
+    )
 
 
 _BUILDERS = {

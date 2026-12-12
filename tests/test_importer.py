@@ -288,13 +288,13 @@ def test_bypass_detection_failure_does_not_break_fetch():
 
 def test_curl_binds_to_interface_when_given():
     """The bypass relies on curl's --interface (SO_BINDTODEVICE on Linux)."""
-    argv, _ = _run(_captured_curl_call(interface="wlan0"))
+    argv, _, _, _ = _run(_captured_curl_call(interface="wlan0"))
     assert "--interface" in argv
     assert argv[argv.index("--interface") + 1] == "wlan0"
 
 
 def test_curl_omits_interface_flag_by_default():
-    argv, _ = _run(_captured_curl_call(interface=None))
+    argv, _, _, _ = _run(_captured_curl_call(interface=None))
     assert "--interface" not in argv
 
 
@@ -303,13 +303,13 @@ def test_curl_pins_the_system_ca_bundle():
     Without --cacert, curl uses whatever the sandbox's CA variables point at.
     """
     with patch.object(importer, "system_ca_bundle", lambda: "/etc/ssl/ca.pem"):
-        argv, _ = _run(_captured_curl_call(interface=None))
+        argv, _, _, _ = _run(_captured_curl_call(interface=None))
     assert argv[argv.index("--cacert") + 1] == "/etc/ssl/ca.pem"
 
 
 def test_curl_omits_cacert_when_no_bundle_is_found():
     with patch.object(importer, "system_ca_bundle", lambda: None):
-        argv, _ = _run(_captured_curl_call(interface=None))
+        argv, _, _, _ = _run(_captured_curl_call(interface=None))
     assert "--cacert" not in argv
 
 
@@ -320,35 +320,144 @@ def test_curl_runs_with_a_scrubbed_environment():
     """
     dirty = {"PATH": "/usr/bin", "LD_LIBRARY_PATH": "/tmp/_MEIabc"}
     with patch.dict("os.environ", dirty, clear=True):
-        _, kwargs = _run(_captured_curl_call(interface=None))
+        _, kwargs, _, _ = _run(_captured_curl_call(interface=None))
     env = kwargs.get("env")
     assert env is not None, "curl must not inherit the sandbox environment"
     assert "LD_LIBRARY_PATH" not in env
     assert env["PATH"] == "/usr/bin"
 
 
-async def _captured_curl_call(interface):
-    """Run _fetch_via_curl against a stubbed subprocess; return (argv, kwargs)."""
+class _FakeStdin:
+    def __init__(self):
+        self.buf = bytearray()
+        self.closed = False
+
+    def write(self, data: bytes):
+        self.buf.extend(data)
+
+    async def drain(self):
+        pass
+
+    def close(self):
+        self.closed = True
+
+
+async def _captured_curl_call(
+    interface, url="https://sub.example.com/s", chunks=None, returncode=0
+):
+    """Run _fetch_via_curl against a stubbed subprocess; return (argv, kwargs, proc, response)."""
     seen = []
     seen_kwargs = {}
+    default_chunks = [b"HTTP/1.1 200 OK\r\n\r\n" + LINK_A.encode()]
 
     class _Proc:
-        returncode = 0
+        def __init__(self):
+            self.returncode = None
+            self._final_rc = returncode
+            self.stdin = _FakeStdin()
+            self.stdout = _ChunkedStream(default_chunks if chunks is None else chunks)
+            self.killed = False
+            self.waited = False
 
-        async def communicate(self):
-            return b"HTTP/1.1 200 OK\r\n\r\n" + LINK_A.encode(), b""
+        def kill(self):
+            self.killed = True
+            self.returncode = -9
+
+        async def wait(self):
+            self.waited = True
+            if self.returncode is None:
+                self.returncode = self._final_rc
+            return self.returncode
+
+    proc = _Proc()
 
     async def fake_exec(*args, **kwargs):
         seen.extend(args)
         seen_kwargs.update(kwargs)
-        return _Proc()
+        return proc
 
     with patch("shutil.which", lambda _name: "/usr/bin/curl"):
         with patch("asyncio.create_subprocess_exec", fake_exec):
-            await importer._fetch_via_curl(
-                "https://sub.example.com/s", 8.0, interface=interface
+            response = await importer._fetch_via_curl(
+                url, 8.0, interface=interface
             )
-    return list(seen), dict(seen_kwargs)
+    return list(seen), dict(seen_kwargs), proc, response
+
+
+def test_curl_passes_url_via_stdin_config_and_locks_protocols():
+    secret_url = 'https://sub.example.com/s?token="abc"\\def'
+    argv, kwargs, proc, response = _run(
+        _captured_curl_call(interface=None, url=secret_url)
+    )
+    assert response.body == LINK_A
+    # Subscription URL / token must never appear in argv (/proc/<pid>/cmdline).
+    assert all("sub.example.com" not in a and "abc" not in a for a in argv)
+    assert "--config" in argv and argv[argv.index("--config") + 1] == "-"
+    assert "--proto" in argv and argv[argv.index("--proto") + 1] == "=http,https"
+    assert "--proto-redir" in argv and argv[argv.index("--proto-redir") + 1] == "=http,https"
+    assert "--max-redirs" in argv and argv[argv.index("--max-redirs") + 1] == "5"
+    assert kwargs.get("stdin") == importer.asyncio.subprocess.PIPE
+    assert proc.stdin.closed is True
+    assert bytes(proc.stdin.buf) == b'url = "https://sub.example.com/s?token=\\"abc\\"\\\\def"\n'
+
+
+def test_curl_rejects_control_characters_in_url():
+    for bad_url in (
+        "https://sub.example.com/s\noutput = /tmp/pwn",
+        "https://sub.example.com/s\r\n",
+        "https://sub.example.com/s\x00",
+    ):
+        with patch("asyncio.create_subprocess_exec") as exec_mock:
+            res = _run(importer._fetch_via_curl(bad_url, 8.0))
+        assert res == importer.SubscriptionResponse(None, None)
+        exec_mock.assert_not_called()
+
+
+def test_curl_aborts_and_reaps_oversized_chunked_stream():
+    huge_chunks = [b"HTTP/1.1 200 OK\r\n\r\n"] + [b"x" * 256 * 1024] * 12
+    _, _, proc, response = _run(_captured_curl_call(interface=None, chunks=huge_chunks))
+    assert response == importer.SubscriptionResponse(None, None)
+    assert proc.killed is True
+    assert proc.waited is True
+    # Stopped early instead of draining the whole stream.
+    assert proc.stdout._chunks
+
+
+def test_curl_kills_and_waits_on_timeout():
+    class _SlowStdout:
+        async def read(self, _n):
+            await asyncio.sleep(10)
+            return b""
+
+    class _SlowProc:
+        def __init__(self):
+            self.returncode = None
+            self.stdin = _FakeStdin()
+            self.stdout = _SlowStdout()
+            self.killed = False
+            self.waited = False
+
+        def kill(self):
+            self.killed = True
+            self.returncode = -9
+
+        async def wait(self):
+            self.waited = True
+            return self.returncode
+
+    proc = _SlowProc()
+
+    async def fake_exec(*_args, **_kwargs):
+        return proc
+
+    with patch("shutil.which", lambda _name: "/usr/bin/curl"):
+        with patch("asyncio.create_subprocess_exec", fake_exec):
+            # timeout=-4.95 -> timeout+5 == 0.05s for fast deterministic test
+            res = _run(importer._fetch_via_curl("https://sub.example.com/s", -4.95))
+
+    assert res == importer.SubscriptionResponse(None, None)
+    assert proc.killed is True
+    assert proc.waited is True
 
 
 # --- capped body reads ---
@@ -517,3 +626,127 @@ def test_refresh_without_subscription():
     store = _store()
     result = _run(importer.refresh_subscription(store))
     assert result["success"] is False
+
+
+# --- core_rejection_reason filtering on bulk imports ---
+
+
+BAD_VLESS = f"vless://{UUID}@bad.example.com:443?type=tcp&security=none#Bad"
+
+
+def test_subscription_url_filters_incompatible_and_fails_if_all_rejected():
+    store = _store()
+    with _patched_fetch(f"{BAD_VLESS}\n{LINK_A}\n"):
+        res = _run(importer.import_link(store, "https://sub.example.com/s"))
+    assert res["success"] is True
+    assert res["profileCount"] == 1
+    assert res["skippedCount"] == 1
+    assert [p["address"] for p in store.list_profiles()] == ["a.example.com"]
+
+    store2 = _store()
+    with _patched_fetch(f"{BAD_VLESS}\n"):
+        res2 = _run(importer.import_link(store2, "https://sub.example.com/s"))
+    assert res2["success"] is False
+    assert "VLESS" in res2["error"]
+    assert store2.list_profiles() == []
+
+
+def test_base64_and_singbox_imports_filter_incompatible_nodes():
+    import json
+
+    # Mixed base64 subscription
+    store = _store()
+    res = _run(importer.import_link(store, _b64(f"{BAD_VLESS}\n{LINK_B}")))
+    assert res["success"] is True
+    assert res["profileCount"] == 1
+    assert res["skippedCount"] == 1
+
+    # All-bad base64 subscription
+    store_bad = _store()
+    res_bad = _run(importer.import_link(store_bad, _b64(BAD_VLESS)))
+    assert res_bad["success"] is False
+    assert "VLESS" in res_bad["error"]
+
+    # Mixed sing-box JSON config
+    sb_mixed = {
+        "outbounds": [
+            {
+                "type": "vless",
+                "tag": "bad",
+                "server": "bad.example.com",
+                "server_port": 443,
+                "uuid": UUID,
+            },
+            {
+                "type": "trojan",
+                "tag": "good",
+                "server": "good.example.com",
+                "server_port": 443,
+                "password": "pw",
+                "tls": {"enabled": True},
+            },
+        ]
+    }
+    store_sb = _store()
+    res_sb = _run(importer.import_link(store_sb, json.dumps(sb_mixed)))
+    assert res_sb["success"] is True
+    assert res_sb["profileCount"] == 1
+    assert res_sb["skippedCount"] == 1
+
+    # All-bad sing-box JSON config
+    sb_bad = {"outbounds": [sb_mixed["outbounds"][0]]}
+    store_sb_bad = _store()
+    res_sb_bad = _run(importer.import_link(store_sb_bad, json.dumps(sb_bad)))
+    assert res_sb_bad["success"] is False
+    assert "VLESS" in res_sb_bad["error"]
+
+
+# --- MAX_PROFILES capacity enforcement ---
+
+
+def test_import_enforces_max_profiles_cap():
+    from backend.src.profile_store import MAX_PROFILES
+
+    store = _store()
+    for i in range(MAX_PROFILES - 1):
+        store.add(
+            {
+                "protocol": "vless",
+                "address": f"m{i}.example.com",
+                "port": 443,
+                "configType": "single",
+                "isValid": True,
+            },
+            make_active=False,
+        )
+
+    # Bulk subscription truncates to remaining capacity (1 slot left).
+    with _patched_fetch(f"{LINK_A}\n{LINK_B}\n"):
+        res_sub = _run(importer.import_link(store, "https://sub.example.com/s"))
+    assert res_sub["success"] is True
+    assert res_sub["profileCount"] == 1
+    assert len(store.list_profiles()) == MAX_PROFILES
+
+    # Single link at full capacity returns clean failure.
+    res_full = _run(importer.import_link(store, LINK_B))
+    assert res_full["success"] is False
+    assert "limit" in res_full["error"].lower()
+
+    # Fill all MAX_PROFILES with manual entries -> subscription fails cleanly.
+    store2 = _store()
+    for i in range(MAX_PROFILES):
+        store2.add(
+            {
+                "protocol": "vless",
+                "address": f"m{i}.example.com",
+                "port": 443,
+                "configType": "single",
+                "isValid": True,
+            },
+            make_active=False,
+        )
+    with _patched_fetch(f"{LINK_A}\n"):
+        res_sub_full = _run(importer.import_link(store2, "https://sub.example.com/s"))
+    assert res_sub_full["success"] is False
+    assert "limit" in res_sub_full["error"].lower()
+

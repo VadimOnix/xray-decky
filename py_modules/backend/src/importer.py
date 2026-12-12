@@ -13,19 +13,25 @@ so the behavior can't drift between entry points:
 import asyncio
 import shutil
 import time
-from typing import Any, Dict, NamedTuple, Optional, Tuple
+from typing import Any, Dict, List, NamedTuple, Optional, Tuple
 
 import aiohttp
 
 from .config_parser import (
     build_profile_config,
+    core_rejection_reason,
     parse_share_link,
     parse_subscription,
     parse_subscription_content,
     validate_share_link,
 )
-from .net_env import clean_subprocess_env, client_ssl_context, system_ca_bundle
-from .profile_store import ProfileStore
+from .net_env import (
+    clean_subprocess_env,
+    client_ssl_context,
+    read_capped,
+    system_ca_bundle,
+)
+from .profile_store import MAX_PROFILES, ProfileStore
 from .singbox_import import looks_like_singbox_config, parse_singbox_config
 from .tun_manager import TUNManager
 
@@ -34,6 +40,7 @@ _USER_AGENT = "xray-decky (Steam Deck; +https://github.com/VadimOnix/xray-decky)
 # Subscription bodies are tiny (a few KB of links); cap reads so a hostile
 # or misconfigured server can't balloon memory.
 _MAX_BODY_BYTES = 2 * 1024 * 1024
+_MAX_HEADER_BYTES = 64 * 1024
 # De facto standard header carrying the account's quota/expiry, emitted by
 # most subscription panels (v2board, marzban, sspanel, …).
 _USERINFO_HEADER = "Subscription-Userinfo"
@@ -45,6 +52,9 @@ _LOCAL_HTTP_PROXY = "http://127.0.0.1:10809"
 # Per-attempt cap so the three fallback attempts together stay within one
 # UI-tolerable wait (a subscription body is a few KB; 8s is generous).
 _ATTEMPT_TIMEOUT = 8.0
+
+# Preserve existing symbol for tests and callers importing _read_capped here.
+_read_capped = read_capped
 
 
 class SubscriptionResponse(NamedTuple):
@@ -85,26 +95,6 @@ async def _tunnel_bypass_interface() -> Optional[str]:
     not hijacking the default route. See TUNManager.get_tunnel_bypass_interface.
     """
     return await TUNManager().get_tunnel_bypass_interface()
-
-
-async def _read_capped(stream: Any, max_bytes: int) -> bytes:
-    """
-    Read up to ``max_bytes + 1`` bytes from an aiohttp stream.
-
-    ``StreamReader.read(n)`` returns whatever is buffered at the time — not n
-    bytes — so a single call truncates any body that arrives in more than one
-    chunk. Read until EOF, stopping one byte past the cap so the caller can
-    still tell an oversized body from an exact fit.
-    """
-    chunks = []
-    total = 0
-    while total <= max_bytes:
-        chunk = await stream.read(max_bytes + 1 - total)
-        if not chunk:
-            break
-        chunks.append(chunk)
-        total += len(chunk)
-    return b"".join(chunks)
 
 
 async def _fetch_via_aiohttp(
@@ -171,12 +161,23 @@ def _split_curl_output(
     return status, headers, raw
 
 
+async def _reap_process(proc: Any) -> None:
+    """Kill and await a subprocess if it is still running (no zombies)."""
+    if getattr(proc, "returncode", None) is None:
+        try:
+            proc.kill()
+        except ProcessLookupError:
+            pass
+        await proc.wait()
+
+
 async def _fetch_via_curl(
     url: str, timeout: float, interface: Optional[str] = None
 ) -> SubscriptionResponse:
     """
     Fetch with the system curl binary (no shell — argv vector via
-    create_subprocess_exec, URL isolated behind ``--``).
+    create_subprocess_exec, URL passed via ``--config -`` stdin so
+    subscription credentials never appear in ``/proc/<pid>/cmdline``).
 
     Python's TLS ClientHello gets stalled by DPI middleboxes on some
     networks where curl's passes, so this is the last-resort path for the
@@ -187,19 +188,32 @@ async def _fetch_via_curl(
     TUN default route — curl is used for this rather than aiohttp because
     aiohttp's connector exposes no per-socket option hook.
     """
+    # Reject control characters before building curl's stdin config (prevents
+    # config-directive injection or NUL truncation).
+    if not url or any(ch in url for ch in ("\r", "\n", "\x00")):
+        return SubscriptionResponse(None, None)
+
     curl = shutil.which("curl")
     if not curl:
         return SubscriptionResponse(None, None)
     args = [
         "-sS",
         "-L",
+        "--proto",
+        "=http,https",
+        "--proto-redir",
+        "=http,https",
+        "--max-redirs",
+        "5",
         "--max-time",
-        str(int(timeout)),
+        str(max(1, int(timeout))),
         "--max-filesize",
         str(_MAX_BODY_BYTES),
         "-A",
         _USER_AGENT,
         "-D",
+        "-",
+        "--config",
         "-",
     ]
     if interface:
@@ -210,20 +224,45 @@ async def _fetch_via_curl(
     bundle = system_ca_bundle()
     if bundle:
         args += ["--cacert", bundle]
+
+    escaped = url.replace("\\", "\\\\").replace('"', '\\"')
+    config_payload = f'url = "{escaped}"\n'.encode("utf-8")
+    max_total = _MAX_BODY_BYTES + _MAX_HEADER_BYTES
+
     proc = await asyncio.create_subprocess_exec(
         curl,
         *args,
-        "--",
-        url,
+        stdin=asyncio.subprocess.PIPE,
         stdout=asyncio.subprocess.PIPE,
         stderr=asyncio.subprocess.DEVNULL,
         env=clean_subprocess_env(),
     )
+
+    async def _communicate_capped() -> bytes:
+        if proc.stdin is not None:
+            proc.stdin.write(config_payload)
+            await proc.stdin.drain()
+            proc.stdin.close()
+        raw_out = (
+            await read_capped(proc.stdout, max_total)
+            if proc.stdout is not None
+            else b""
+        )
+        if len(raw_out) > max_total:
+            return raw_out
+        await proc.wait()
+        return raw_out
+
     try:
-        raw, _ = await asyncio.wait_for(proc.communicate(), timeout + 5)
-    except asyncio.TimeoutError:
-        proc.kill()
+        raw = await asyncio.wait_for(_communicate_capped(), timeout + 5)
+    except (asyncio.TimeoutError, Exception):
+        await _reap_process(proc)
         return SubscriptionResponse(None, None)
+
+    if len(raw) > max_total:
+        await _reap_process(proc)
+        return SubscriptionResponse(None, None)
+
     if proc.returncode != 0:
         return SubscriptionResponse(None, None)
     status, headers, body = _split_curl_output(raw)
@@ -248,27 +287,10 @@ async def fetch_subscription(
     token-authenticated admin — the same trust model as every proxy client
     with subscription support. The response is never echoed back; it is
     only parsed for share links, size-capped, and restricted to http(s).
-
-    Several paths are tried in order, because networks break each in a
-    different way:
-
-    1. ``direct`` — a plain aiohttp GET; works everywhere else.
-    2. ``interface bypass`` — curl bound to the physical NIC, attempted only
-       while TUN mode holds the default route. Without it every other attempt
-       (including ``curl`` below) is pulled into the tunnel, so a tunnel that
-       cannot carry the request makes them all fail together and instantly —
-       and the subscription looks broken when it is merely unreachable
-       *through itself*.
-    3. ``local proxy`` — the same GET through xray's local HTTP proxy;
-       encrypted past DPI when the tunnel is up, fails instantly when it isn't.
-       Deliberately kept after the bypass: it is the path that works when the
-       ISP blocks the subscription host but the tunnel is healthy.
-    4. ``curl`` — the system binary, whose TLS fingerprint passes DPI that
-       stalls Python's.
-
-    Failures are logged by attempt name only — never the URL, a credential.
     """
-    if not url.lower().startswith(("http://", "https://")):
+    if not url.lower().startswith(("http://", "https://")) or any(
+        ch in url for ch in ("\r", "\n", "\x00")
+    ):
         return SubscriptionResponse(None, None)
     attempt_timeout = min(timeout, _ATTEMPT_TIMEOUT)
     try:
@@ -317,6 +339,43 @@ async def fetch_subscription(
     return SubscriptionResponse(None, None)
 
 
+def _filter_compatible_nodes(
+    nodes: List[Dict[str, Any]],
+) -> Tuple[List[Dict[str, Any]], int, Optional[str]]:
+    """Keep nodes accepted by the core; return (compatible, skipped_count, first_reason)."""
+    compatible: List[Dict[str, Any]] = []
+    skipped = 0
+    first_reason: Optional[str] = None
+    for node in nodes:
+        reason = core_rejection_reason(node)
+        if reason is None:
+            compatible.append(node)
+        else:
+            skipped += 1
+            if first_reason is None:
+                first_reason = reason
+    return compatible, skipped, first_reason
+
+
+def _enforce_bulk_capacity(
+    store: ProfileStore, configs: List[Dict[str, Any]]
+) -> Tuple[Optional[List[Dict[str, Any]]], Optional[str]]:
+    """Cap incoming subscription profiles so total stored profiles stay <= MAX_PROFILES."""
+    kept_manual = [
+        p for p in store.list_profiles() if p.get("configType") != "subscription"
+    ]
+    available = MAX_PROFILES - len(kept_manual)
+    if available <= 0:
+        return None, f"Profile limit reached ({MAX_PROFILES})"
+    if len(configs) > available:
+        print(
+            "Xray Decky Plugin: truncating bulk import from "
+            f"{len(configs)} to {available} profile(s) (limit {MAX_PROFILES})"
+        )
+        return configs[:available], None
+    return configs, None
+
+
 async def import_link(store: ProfileStore, link: str) -> Dict[str, Any]:
     """
     Import a link into the profile store.
@@ -346,19 +405,33 @@ async def import_link(store: ProfileStore, link: str) -> Dict[str, Any]:
                 "success": False,
                 "error": "Subscription contains no supported share links",
             }
+        compatible, skipped, first_reason = _filter_compatible_nodes(nodes)
+        if not compatible:
+            return {"success": False, "error": first_reason}
+        if skipped > 0:
+            print(
+                "Xray Decky Plugin: skipped "
+                f"{skipped} incompatible node(s) during subscription import"
+            )
         configs = []
-        for node in nodes:
+        for node in compatible:
             config = build_profile_config(node, link, "subscription")
             config["lastValidatedAt"] = now
             configs.append(config)
-        store.replace_subscription_profiles(configs)
-        store.set_subscription(link, len(configs), userinfo=response.userinfo)
-        return {
+        capped, cap_err = _enforce_bulk_capacity(store, configs)
+        if cap_err is not None or capped is None:
+            return {"success": False, "error": cap_err}
+        store.replace_subscription_profiles(capped)
+        store.set_subscription(link, len(capped), userinfo=response.userinfo)
+        res: Dict[str, Any] = {
             "success": True,
             "error": None,
-            "config": configs[0],
-            "profileCount": len(configs),
+            "config": capped[0],
+            "profileCount": len(capped),
         }
+        if skipped > 0:
+            res["skippedCount"] = skipped
+        return res
 
     if looks_like_singbox_config(link):
         # A pasted sing-box JSON config: import every server outbound. Like a
@@ -369,19 +442,33 @@ async def import_link(store: ProfileStore, link: str) -> Dict[str, Any]:
                 "success": False,
                 "error": "sing-box config has no supported server outbounds",
             }
+        compatible, skipped, first_reason = _filter_compatible_nodes(nodes)
+        if not compatible:
+            return {"success": False, "error": first_reason}
+        if skipped > 0:
+            print(
+                "Xray Decky Plugin: skipped "
+                f"{skipped} incompatible node(s) during sing-box import"
+            )
         configs = []
-        for node in nodes:
+        for node in compatible:
             config = build_profile_config(node, "sing-box-json", "subscription")
             config["lastValidatedAt"] = now
             configs.append(config)
-        store.replace_subscription_profiles(configs)
+        capped, cap_err = _enforce_bulk_capacity(store, configs)
+        if cap_err is not None or capped is None:
+            return {"success": False, "error": cap_err}
+        store.replace_subscription_profiles(capped)
         store.clear_subscription()
-        return {
+        res = {
             "success": True,
             "error": None,
-            "config": configs[0],
-            "profileCount": len(configs),
+            "config": capped[0],
+            "profileCount": len(capped),
         }
+        if skipped > 0:
+            res["skippedCount"] = skipped
+        return res
 
     is_valid, error_msg = validate_share_link(link)
     if not is_valid:
@@ -392,7 +479,10 @@ async def import_link(store: ProfileStore, link: str) -> Dict[str, Any]:
         # Single link: append to the profile list and make it active.
         config = build_profile_config(parsed, link, "single")
         config["lastValidatedAt"] = now
-        store.add(config)
+        try:
+            store.add(config)
+        except ValueError as e:
+            return {"success": False, "error": str(e)}
         return {
             "success": True,
             "error": None,
@@ -405,19 +495,33 @@ async def import_link(store: ProfileStore, link: str) -> Dict[str, Any]:
     nodes = parse_subscription(link)
     if not nodes:
         return {"success": False, "error": "Failed to parse share link"}
+    compatible, skipped, first_reason = _filter_compatible_nodes(nodes)
+    if not compatible:
+        return {"success": False, "error": first_reason}
+    if skipped > 0:
+        print(
+            "Xray Decky Plugin: skipped "
+            f"{skipped} incompatible node(s) during base64 import"
+        )
     configs = []
-    for node in nodes:
+    for node in compatible:
         config = build_profile_config(node, link, "subscription")
         config["lastValidatedAt"] = now
         configs.append(config)
-    store.replace_subscription_profiles(configs)
+    capped, cap_err = _enforce_bulk_capacity(store, configs)
+    if cap_err is not None or capped is None:
+        return {"success": False, "error": cap_err}
+    store.replace_subscription_profiles(capped)
     store.clear_subscription()
-    return {
+    res = {
         "success": True,
         "error": None,
-        "config": configs[0],
-        "profileCount": len(configs),
+        "config": capped[0],
+        "profileCount": len(capped),
     }
+    if skipped > 0:
+        res["skippedCount"] = skipped
+    return res
 
 
 async def refresh_subscription(store: ProfileStore) -> Dict[str, Any]:

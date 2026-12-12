@@ -253,3 +253,72 @@ def test_import_singbox_config_without_servers_fails():
     assert result["success"] is False
     assert "sing-box" in result["error"].lower()
     assert store.list_profiles() == []
+
+
+def test_ipv6_server_outbounds_parse_across_all_protocols():
+    v6 = "2001:db8::42"
+    config = {
+        "outbounds": [
+            {
+                "type": "vless",
+                "tag": "v6-vless",
+                "server": v6,
+                "server_port": 443,
+                "uuid": UUID,
+                "tls": {"enabled": True, "server_name": "v6.example.com"},
+            },
+            {
+                "type": "trojan",
+                "tag": "v6-trojan",
+                "server": v6,
+                "server_port": 443,
+                "password": "pw",
+                "tls": {"enabled": True},
+            },
+            {
+                "type": "shadowsocks",
+                "tag": "v6-ss",
+                "server": v6,
+                "server_port": 8388,
+                "method": "aes-256-gcm",
+                "password": "pw",
+            },
+            {
+                "type": "vmess",
+                "tag": "v6-vmess",
+                "server": v6,
+                "server_port": 443,
+                "uuid": UUID,
+                "tls": {"enabled": True},
+            },
+            {
+                "type": "hysteria2",
+                "tag": "v6-hy2",
+                "server": v6,
+                "server_port": 443,
+                "password": "pw",
+                "tls": {"enabled": True},
+            },
+            {
+                "type": "tuic",
+                "tag": "v6-tuic",
+                "server": v6,
+                "server_port": 443,
+                "uuid": UUID,
+                "password": "pw",
+                "tls": {"enabled": True},
+            },
+        ]
+    }
+    profiles = parse_singbox_config(json.dumps(config))
+    assert len(profiles) == 6
+    assert {p["protocol"] for p in profiles} == {
+        "vless",
+        "trojan",
+        "shadowsocks",
+        "vmess",
+        "hysteria2",
+        "tuic",
+    }
+    assert all(p["address"] == v6 for p in profiles)
+
