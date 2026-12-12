@@ -7,8 +7,47 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Security
+
+- Authenticated the LAN QR import endpoint (`POST /import`) with a dedicated,
+  rotating import token (`X-Import-Token`) encoded in the `#token=` URL
+  fragment and displayed in the Quick Access Menu for manual entry. The token
+  rotates immediately after each successful import and on configuration reset,
+  shares the admin API's brute-force rate limiter, rejects cross-site and
+  non-JSON requests before token verification, and enforces a 2 MiB request
+  body limit.
+- Added strict Content Security Policy, `X-Frame-Options: DENY`,
+  `X-Content-Type-Options: nosniff`, `Referrer-Policy: no-referrer`, and
+  `Cache-Control: no-store` headers across the embedded HTTPS server, extracted
+  the import page script to `defaults/static/import.js`, migrated admin panel
+  QR/bootstrap URLs to `#token=` fragments with header-only `/api/v1/*` auth,
+  and cleared cached exported credentials from memory when collapsing the
+  export section.
+- Hardened TLS certificate generation (atomic `0600` private key creation,
+  permission repair on startup, `localhost`/`127.0.0.1` SANs, scrubbed
+  subprocess environment, and automatic renewal within 30 days of expiry),
+  moved generated xray-core and sing-box runtime configs to a private `0700`
+  directory with `0600` permissions and boot-time cleanup, and passed
+  subscription URLs to `curl` via stdin (`--config -`) with `--proto =http,https`,
+  `--proto-redir =http,https`, and `--max-redirs 5`.
+- Removed unused raw `SettingsManager` RPC methods from the plugin backend and
+  capped stored profiles (500) and subscription names (128 characters).
+
 ### Fixed
 
+- Continuously drain xray-core and sing-box stdout/stderr pipes into bounded
+  ring buffers so long-running proxy sessions cannot deadlock after 64 KiB of
+  core logs, and remove temporary config files on failed core starts.
+- Serialized connection, binary download, and LAN-rebind transitions with
+  deadlock-free locking, fast-failing overlapping connects, cancellable
+  downloads on Disconnect/unload, read-only status queries, fail-closed
+  supervisor TUN recovery, unconditional teardown of both cores on unload, and
+  startup state reconciliation against the live kill-switch firewall chain.
+- Fixed IPv6 host bracketing when exporting share links and importing sing-box
+  JSON configs (while keeping VMess JSON unbracketed), stripped brackets on
+  legacy base64 Shadowsocks links, joined multi-chunk responses in the update
+  checker, and filtered core-incompatible nodes consistently across
+  subscription URL, base64, and sing-box bulk imports.
 - The server picker's Ping controls now navigate horizontally with a gamepad
   and use matching button sizes. The selected server's dropdown label also
   refreshes its latency after a test instead of retaining an older value.
