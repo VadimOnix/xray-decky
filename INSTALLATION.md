@@ -1,117 +1,65 @@
-# Installation Guide: Xray Decky Plugin
+# Installation Guide — Xray Decky
 
-## TUN Mode Privilege Setup
+## Installing the Plugin
 
-TUN mode allows system-wide traffic routing through the proxy. It requires elevated privileges to create network interfaces.
+**Prerequisites:** Steam Deck (or SteamOS device) with [Decky Loader](https://wiki.deckbrew.xyz/) installed.
 
-### Method 1: Sudo Exemption (Recommended)
+Xray Decky is **not** published in the Decky Plugin Store. Use either of the two supported install channels:
 
-This method allows the plugin to create TUN interfaces without password prompts.
+1. **Installer script (recommended):**
+   - **One-click `.desktop` launcher (Desktop Mode):** Download [Install-Xray-Decky.desktop](https://raw.githubusercontent.com/VadimOnix/xray-decky/master/scripts/Install-Xray-Decky.desktop), enable **Properties → Permissions → Is executable**, and double-click it.
+   - **Konsole:**
+     ```bash
+     curl -sSL https://raw.githubusercontent.com/VadimOnix/xray-decky/master/scripts/install-xray-decky.sh | bash
+     ```
+2. **Release ZIP via Decky Loader:**
+   - Copy the `.zip` asset URL from the [latest GitHub release](https://github.com/VadimOnix/xray-decky/releases/latest).
+   - Open **Decky → Settings → Developer → Install Plugin from URL** and paste the URL.
 
-#### Step 1: Enable Developer Mode
+## TUN Mode Privileges & Routing
 
-1. Go to Settings → System
-2. Enable Developer Mode
+TUN mode creates a virtual network interface (`xray0`) so **all** system traffic — including games in Gaming Mode that ignore SOCKS settings — routes through your encrypted tunnel.
 
-#### Step 2: Create Sudoers Configuration
+- **No manual sudoers setup required:** `plugin.json` declares `"flags": ["root"]`, so Decky Loader runs the backend with `CAP_NET_ADMIN` automatically. You do **not** need to create `/etc/sudoers.d/decky-tun` or run `setcap`.
+- **Automatic privilege check:** The plugin verifies `/dev/net/tun` and `CAP_NET_ADMIN` directly via `/proc/self/status` without spawning subprocesses.
+- **Automatic routing & leak protection:**
+  - Adds `default dev xray0 metric 50` (outranking both docked Ethernet `metric 100` and Wi-Fi `metric 600`) without overwriting existing routes, and re-applies it automatically after sleep/resume.
+  - Installs a fail-closed IPv6 TUN block (`XRAY_TUN_IPV6_BLOCK`) so global IPv6 and IPv6 DNS never bypass the IPv4 tunnel (gracefully skipped on IPv6-disabled kernels).
+  - Redirects private-subnet UDP/TCP port-53 queries (`XRAY_TUN_DNS`) into the tunnel so home-router DNS does not leak outside `xray0`. *(Note: router-local hostnames such as `*.lan` do not resolve while TUN DNS redirect is active.)*
 
-1. Open Konsole (Desktop Mode) or SSH into your Steam Deck
-2. Create a sudoers configuration file:
+## Troubleshooting & Recovery
+
+### "Insufficient privileges" for TUN mode
+
+1. Restart Decky Loader so the plugin reloads with its `"root"` flag:
    ```bash
-   sudo nano /etc/sudoers.d/decky-tun
+   sudo systemctl restart plugin_loader
    ```
+2. Confirm `/dev/net/tun` exists (`ls -l /dev/net/tun`) and re-toggle **TUN mode** in the Quick Access Menu.
 
-3. Add the following lines:
-   ```
-   # Allow Decky Loader to manage TUN interfaces
-   deck ALL=(ALL) NOPASSWD: /usr/bin/ip tuntap add mode tun *
-   deck ALL=(ALL) NOPASSWD: /usr/bin/ip tuntap del mode tun *
-   ```
+### Checking TUN state on the Deck
 
-4. Save and exit (Ctrl+X, then Y, then Enter)
-
-5. Set correct permissions:
-   ```bash
-   sudo chmod 0440 /etc/sudoers.d/decky-tun
-   ```
-
-6. Verify the configuration:
-   ```bash
-   sudo visudo -c -f /etc/sudoers.d/decky-tun
-   ```
-   Should output: `/etc/sudoers.d/decky-tun: parsed OK`
-
-#### Step 3: Verify in Plugin
-
-1. Open the Xray Decky plugin in Decky Loader
-2. The plugin will automatically check for privileges
-3. If setup is correct, TUN mode toggle will be enabled
-
-### Method 2: Linux Capabilities (Advanced)
-
-This method uses Linux capabilities instead of sudo.
-
-1. Find the Decky Loader binary path
-2. Set CAP_NET_ADMIN capability:
-   ```bash
-   sudo setcap cap_net_admin+ep /path/to/decky-loader
-   ```
-
-**Note**: This method is more complex and may not work with AppImage/Flatpak distributions.
-
-### Troubleshooting
-
-#### "Insufficient privileges" error
-
-1. Verify sudoers file exists and has correct permissions:
-   ```bash
-   ls -l /etc/sudoers.d/decky-tun
-   ```
-   Should show: `-r--r----- 1 root root`
-
-2. Test sudo command manually:
-   ```bash
-   sudo ip tuntap add mode tun test0
-   sudo ip tuntap del mode tun test0
-   ```
-   Should work without password prompt
-
-3. Check sudoers syntax:
-   ```bash
-   sudo visudo -c
-   ```
-
-#### TUN mode still not working / traffic not routed through proxy
-
-1. **Verify TUN interface exists** (with plugin running and TUN enabled):
-   ```bash
-   ip link show xray0
-   # or: ip link show tun0
-   ```
-
-2. **System routing**: Xray does not auto-modify the system routing table. If traffic still uses your real IP, ensure default route points to the TUN interface. With the plugin running as root and TUN enabled:
-   ```bash
-   # Check current routes
-   ip route
-   # The default route should go via xray0 (or tun0) when TUN is active
-   ```
-   If the interface exists but traffic bypasses it, you may need to add routes manually (advanced; consult Xray TUN docs).
-
-3. Check plugin logs for detailed error messages
-
-### Security Considerations
-
-- The sudo exemption is limited to specific ip commands only
-- It does not grant full root access
-- The configuration is read-only and cannot be modified by the plugin
-- Always verify the sudoers file syntax before saving
-
-### Reverting Changes
-
-To remove the sudo exemption:
+With the plugin connected in TUN mode, you can verify the interface and routes from Konsole or SSH:
 
 ```bash
-sudo rm /etc/sudoers.d/decky-tun
+ip link show xray0
+ip route show default
 ```
 
-The plugin will continue to work in SOCKS proxy mode without TUN mode.
+### Emergency network recovery
+
+If connectivity is ever interrupted after an unclean exit or kill-switch activation, run the recovery script shipped with the plugin:
+
+```bash
+sudo bash ~/homebrew/plugins/xray-decky/recover.sh
+```
+
+It unconditionally removes `XRAY_KILLSWITCH`, `XRAY_TUN_IPV6_BLOCK`, `XRAY_TUN_DNS`, stale `xray0` routes, running proxy cores, and desktop system-proxy settings.
+
+### Cleaning up legacy v1 sudoers files
+
+If you created `/etc/sudoers.d/decky-tun` for an older v1 release, it is no longer needed and can be removed safely:
+
+```bash
+sudo rm -f /etc/sudoers.d/decky-tun
+```

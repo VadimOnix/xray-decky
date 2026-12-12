@@ -97,7 +97,7 @@ In `~/.ssh/config` for host `steamdeck` add:
 IdentityFile ~/.ssh/id_deck
 ```
 
-After that, `ssh steamdeck` and `./deploy-sync.sh` should not ask for a password.
+After that, `ssh steamdeck` and `./deploy.sh` (`pnpm run deploy`) should not ask for a password.
 
 ### 5. Root session
 
@@ -164,6 +164,6 @@ Enter the `deck` user password when prompted. After that, from the PC rsync (aft
 
 **If password is still asked:** on the Deck run `sudo -l -U deck`. You should see two NOPASSWD lines: for chown and for systemctl. Rules are written to `zzz-decky-restart` (the `zzz-` prefix ensures the file is read last and is not overridden by a general `(ALL) ALL` rule). Re-run the setup script and verify again from the PC.
 
-**If after Decky restart rsync reports "Permission denied":** ensure the setup script was run and it includes the chown rule. Before each rsync, `deploy-sync.sh` runs `sudo chown -R deck:deck .../xray-decky`; without NOPASSWD for this command you will be prompted for a password or the write will fail.
+**If after Decky restart rsync reports "Permission denied":** ensure the setup script was run and it includes the chown rule. Before each rsync, `./deploy.sh` (`pnpm run deploy`) runs `sudo chown -R deck:deck .../xray-decky`; without NOPASSWD for this command you will be prompted for a password or the write will fail.
 
 In VS Code/Cursor you can use the **restart-decky** task (if it uses the same host).

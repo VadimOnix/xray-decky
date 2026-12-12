@@ -15,6 +15,60 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   on cross-origin redirects or HTTPS→HTTP downgrades, passed to `curl` via
   stdin `--config -`, never logged, and controllable with a toggle +
   confirmation-guarded Regenerate button in the Web Admin Panel).
+- The Quick Access Menu server picker now has visible Ping and Ping All
+  controls, including when only one server is saved. Ping tests a selected
+  server without changing the active connection. The controls replace the
+  previous X / … context-menu Ping All action.
+- Imports now fail with a readable message instead of a config the core will
+  not load. A share link xray-core has stopped accepting — Shadowsocks over
+  the removed `none` / `plain` ciphers, or VLESS/Trojan without TLS or REALITY
+  pointing at a public address — is turned down at import with an explanation
+  and a suggested fix. The private-address test mirrors the core's own geodata
+  and was cross-checked host by host against the upstream binary.
+- Share links can now carry certificate pinning: `pcs` /
+  `pinnedPeerCertSha256` (comma-separated SHA-256 hex) and `vcn` /
+  `verifyPeerCertByName` (comma-separated names) are parsed, passed through to
+  the xray-core config, and exported back out. Malformed pins are dropped at
+  import so a bad link cannot produce a config the core will not start.
+
+### Changed
+
+- Updated bundled `xray-core` from `v26.3.27` to `v26.11.9` in
+  `py_modules/backend/src/xray_version.json` (with refreshed SHA-256) and
+  migrated `direct` (`freedom`) outbound `domainStrategy` to
+  `streamSettings.sockopt.domainStrategy`. Note that upstream `v26.9.9+`
+  hardening rejects unencrypted VLESS/Trojan to public addresses and removed
+  Shadowsocks `none` / `plain` ciphers.
+- Updated pinned `sing-box` (used on demand for Hysteria2 and TUIC) from
+  `v1.11.15` to `v1.14.9` in `py_modules/backend/src/singbox_version.json`
+  (with refreshed SHA-256) and migrated its TUN/DNS schema to typed DNS
+  servers with `default_domain_resolver`. The `v1.14.x` binary is dynamically
+  linked against unversioned libc/pthread (no new glibc floor on SteamOS) and
+  runs without `libcronet.so`.
+- Excluded frontend source maps (`dist/*.map`) from packaged plugin archives,
+  included `THIRD_PARTY_NOTICES.md` in every staged plugin build/ZIP, and
+  replaced `react-icons` with lightweight inline SVG icon components
+  (`src/components/ui/icons.tsx`), significantly shrinking the release zip.
+- Overhauled the Astro documentation site (`site/`): removed 31 unused image
+  assets (~22.6 MB), converted `changelog.html` to build-time static rendering
+  from `CHANGELOG.md`, bundled CSS and JS through Vite with `prefetch: true`,
+  added favicon, skip link, `:focus-visible`, proper `og:locale` /
+  `og:locale:alternate` / `og:site_name` and MIT license URL in JSON-LD, fixed
+  `/fa/` RTL demo layout, localized animated demo states with hidden-tab
+  pausing, made scroll reveals progressive-enhancement, and refreshed all 5
+  locale dictionaries (`7` protocols, `socks://`, updated test counts and
+  troubleshooting paths).
+- Documentation and site now list only two installation channels: the
+  installer script (`scripts/install-xray-decky.sh` and the one-click
+  `.desktop` wrapper) and the release zip installed through Decky →
+  Settings → Developer → Install Plugin from URL (removed Decky Plugin Store
+  instructions across all five READMEs, `INSTALLATION.md`, and site locales),
+  and refreshed `SECURITY.md`, `CONTRIBUTING.md`, `docs/DEVELOPMENT.md`,
+  `THIRD_PARTY_NOTICES.md`, and `pyproject.toml`.
+- `scripts/seo-check.mjs --site` additionally asserts that `sitemap-index.xml`
+  exists and lists the absolute `sitemap-0.xml` URL, and that per-URL hreflang
+  alternates in the sitemap equal the page's own `<link rel="alternate">` set;
+  `site/public/robots.txt` documents that it deploys under `/xray-decky/`.
 
 ### Security
 
@@ -63,16 +117,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   blocking `isActive` status, guards management operations and binary downloads
   while `BLOCKED`, disables unmarked interface-bypass subscription fetches
   while armed, and reconciles leftover firewall chains unconditionally on boot.
-
-### Changed
-
-- Updated pinned `xray-core` to `v26.11.9` and `sing-box` to `v1.14.9`, and
-  migrated `xray-core`'s `direct` (`freedom`) outbound `domainStrategy` to
-  `streamSettings.sockopt.domainStrategy`.
-- Excluded frontend source maps (`dist/*.map`) from packaged plugin archives
-  and replaced the `react-icons` dependency with lightweight inline SVG icon
-  components (`src/components/ui/icons.tsx`), significantly shrinking the
-  release zip.
 
 ### Fixed
 
@@ -143,88 +187,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   and use matching button sizes. The selected server's dropdown label also
   refreshes its latency after a test instead of retaining an older value.
 - TLS profiles that carry `allowInsecure` (from an `allowInsecure=1` or
-  `insecure=1` share link) no longer take xray-core down. The plugin was
-  writing that key into the generated config, and xray-core has removed it:
-  the core refuses to load the whole config file, so one such profile broke
-  every profile, not just its own. The key is no longer emitted. It is still
-  kept on the profile and still exported back into share links, and sing-box
-  continues to honor it as `insecure`, so Hysteria2 and TUIC are unaffected.
-  Note that there is no longer any way to skip certificate verification in
-  xray-core, so such a profile now negotiates plain verified TLS.
-
-### Added
-
-- The Quick Access Menu server picker now has visible Ping and Ping All
-  controls, including when only one server is saved. Ping tests a selected
-  server without changing the active connection. The controls replace the
-  previous X / … context-menu Ping All action.
-- Imports now fail with a readable message instead of a config the core will
-  not load. A share link xray-core has stopped accepting — Shadowsocks over
-  the removed `none` / `plain` ciphers, or VLESS/Trojan without TLS or REALITY
-  pointing at a public address — is turned down at import with an explanation
-  and a suggested fix. Previously such a link imported fine and then made the
-  core refuse to start, which broke every other profile too and surfaced as a
-  generic failure. The private-address test mirrors the core's own geodata and
-  was cross-checked host by host against the v26.9.9 binary.
-- Share links can now carry certificate pinning: `pcs` /
-  `pinnedPeerCertSha256` (comma-separated SHA-256 hex) and `vcn` /
-  `verifyPeerCertByName` (comma-separated names) are parsed, passed through to
-  the xray-core config, and exported back out. These are the two options
-  xray-core offers in place of the removed `allowInsecure`; both still verify
-  the peer. Malformed pins are dropped at import so a bad link cannot produce
-  a config the core will not start.
-
-### Changed
-
-- Pinned sing-box (the second core, used for Hysteria2 and TUIC) updated from
-  v1.11.15 to v1.14.1 in `py_modules/backend/src/singbox_version.json`. Every
-  config the plugin generates for that core — Hysteria2 plain, with `insecure`
-  and with Salamander obfuscation, and TUIC plain, with congestion control and
-  UDP relay mode, and with ALPN — passes `sing-box check` on the new binary in
-  both normal and TUN mode, with no deprecation warnings, and the process
-  starts and serves its SOCKS inbound. One packaging note: the v1.14.x tarball
-  also ships `libcronet.so` and the binary is dynamically linked rather than
-  static, where v1.11.15 was static. It needs only unversioned libc and
-  pthread symbols, so there is no new glibc floor on SteamOS, and it runs
-  without `libcronet.so` present — that library backs a Cloudflare outbound
-  the plugin never configures, and it is loaded lazily. The downloader keeps
-  extracting just the `sing-box` binary, which was verified end to end against
-  the new pin.
-- Bundled xray-core updated from v26.3.27 to v26.9.9 in
-  `py_modules/backend/src/xray_version.json`, with the pinned SHA-256
-  refreshed to match the new `Xray-linux-64.zip` asset. The release
-  workflow and the runtime self-heal downloader both read that pin, so a
-  freshly packaged binary and a re-downloaded one stay on the same version.
-  Three upstream hardening changes in this range reject configs that v26.3.27
-  still accepted, so a small number of imported profiles can stop working:
-  VLESS without TLS/REALITY and without `encryption` is refused when the
-  server address is public, Trojan without TLS is refused on a public address
-  too, and the Shadowsocks `none` / `plain` ciphers were removed. "Private"
-  here is what the core's own geodata calls private: private, loopback,
-  link-local, CGNAT, multicast and reserved IPs, plus `.local`, `.lan`,
-  `.internal`, `.localdomain`, `.localhost`, `.home.arpa`, `.test`,
-  `.invalid`, `.example` and names with no dot. Everything else the plugin
-  emits — VLESS over REALITY, TLS, WS and gRPC, Trojan over TLS, VMess,
-  SOCKS, the AEAD and 2022-blake3 Shadowsocks ciphers, and TUN mode — was
-  verified against the new binary and is unaffected.
-- Documentation and site now list only two installation channels: the
-  installer script (`scripts/install-xray-decky.sh` and the one-click
-  `.desktop` wrapper) and the release zip installed through Decky →
-  Settings → Developer → Install Plugin from URL. The Decky Plugin Store
-  instructions were removed from the five READMEs and the landing/guide
-  pages in all five locales — the Decky Loader maintainers declined to list
-  the plugin over GPL licensing concerns about the proxy cores.
-- `scripts/seo-check.mjs --site` additionally asserts that `sitemap-index.xml`
-  exists and lists the absolute `sitemap-0.xml` URL, and that per-URL hreflang
-  alternates in the sitemap equal the page's own `<link rel="alternate">` set.
-- `site/public/robots.txt` documents that it deploys under `/xray-decky/` and is
-  therefore ignored by crawlers, which only read robots.txt at the host root.
-
-### Fixed
-
+  `insecure=1` share link) no longer take xray-core down. The key is no longer
+  emitted into xray-core configs (which removed it), while still preserved on
+  the profile, exported back into share links, and honored as `insecure` by
+  sing-box for Hysteria2 and TUIC.
 - Site sitemap now carries `hreflang="x-default"` on every localized URL, so the
-  sitemap's hreflang set matches the one each page declares in `<head>`. The two
-  sets disagreeing made the annotations conflicting rather than complementary.
+  sitemap's hreflang set matches the one each page declares in `<head>`.
 
 ## [2.3.2] - 2026-08-13
 

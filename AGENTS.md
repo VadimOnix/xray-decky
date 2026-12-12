@@ -103,5 +103,5 @@ Feature work follows the [superpowers](https://github.com/obra/superpowers) skil
 ## Active Technologies
 
 - TypeScript/React 19 (frontend, `src/`) + @decky/ui, @decky/api, qrcode.react
-- Python 3.11+ asyncio (backend, `py_modules/backend/`) + aiohttp, cryptography
+- Python 3.11+ asyncio (backend, `py_modules/backend/`) + aiohttp
 - Decky SettingsManager for persistence; no database

@@ -1,7 +1,8 @@
 [project]
 name = "xray-decky"
-version = "1.0.0"
-description = "Decky Loader plugin for VLESS proxy connections with Reality protocol support"
+# Canonical release version lives in package.json.
+version = "2.3.2"
+description = "VPN & proxy client for Steam Deck — Decky Loader plugin for VLESS (REALITY), VMess, Trojan, Shadowsocks, SOCKS5, Hysteria2 and TUIC"
 readme = "README.md"
 requires-python = ">=3.11"
 
