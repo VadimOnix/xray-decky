@@ -64,15 +64,15 @@ switch 防火墙链、残留的 TUN 路由以及系统代理设置。
 若不启用 TUN，插件会回退到 SOCKS 代理模式，该模式在桌面模式下可用，但在
 游戏模式下可能无法覆盖游戏和系统服务。
 
-**使用说明、故障排查等：** 参见 [GitHub Pages 文档](https://vadimonix.github.io/xray-decky/)。
+**使用说明、故障排查等：** 参见 [GitHub Pages 文档](https://vadimonix.github.io/xray-decky/zh/)。
 
 ## 开发
 
 ### 前置条件
 
-- Node.js v16.14+
+- Node.js 22.22.2+
 - pnpm v9（必须）
-- Python 3.x
+- Python 3.11+
 - xray-core 可执行文件
 
 ### 环境搭建
@@ -122,10 +122,13 @@ Xray Decky 免费且开源，由作者利用业余时间开发。如果它帮你
 
 ## 许可证
 
-MIT — 详见 LICENSE 文件。
+MIT — 详见 [LICENSE](LICENSE) 与 [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)。
 
 ## 相关资源
 
+- [更新日志](CHANGELOG.md)
+- [安全策略](SECURITY.md)
+- [第三方组件声明](THIRD_PARTY_NOTICES.md)
 - [Decky Loader](https://wiki.deckbrew.xyz/)
 - [xray-core](https://xtls.github.io/)
 - [插件规格说明](./specs/001-xray-vless-decky/spec.md)

@@ -85,15 +85,15 @@ Sin TUN, el plugin recurre al modo proxy SOCKS, que funciona en modo
 Desktop pero puede no cubrir juegos ni servicios del sistema en el modo
 Gaming.
 
-**Uso, solución de problemas y más:** [documentación en GitHub Pages](https://vadimonix.github.io/xray-decky/).
+**Uso, solución de problemas y más:** [documentación en GitHub Pages](https://vadimonix.github.io/xray-decky/es/).
 
 ## Desarrollo
 
 ### Requisitos previos
 
-- Node.js v16.14+
+- Node.js 22.22.2+
 - pnpm v9 (obligatorio)
-- Python 3.x
+- Python 3.11+
 - binario de xray-core
 
 ### Configuración
@@ -143,10 +143,13 @@ autor. Si te salvó la partida, una donación en cripto ayuda a mantenerlo.
 
 ## Licencia
 
-MIT — consulta LICENSE.
+MIT — consulta [LICENSE](LICENSE) y [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).
 
 ## Recursos
 
+- [Registro de cambios](CHANGELOG.md)
+- [Política de seguridad](SECURITY.md)
+- [Avisos de terceros](THIRD_PARTY_NOTICES.md)
 - [Decky Loader](https://wiki.deckbrew.xyz/)
 - [xray-core](https://xtls.github.io/)
 - [Especificación del plugin](./specs/001-xray-vless-decky/spec.md)

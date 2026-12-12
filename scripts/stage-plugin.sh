@@ -38,7 +38,7 @@ mkdir -p "$DEST"
 mkdir -p "$DEST/dist"
 cp -r dist/. "$DEST/dist/"
 find "$DEST/dist" -name '*.map' -delete
-cp package.json plugin.json main.py LICENSE "$DEST/"
+cp package.json plugin.json main.py LICENSE THIRD_PARTY_NOTICES.md "$DEST/"
 [ -f README.md ] && cp README.md "$DEST/"
 
 # Network recovery script (run manually if the Deck loses connectivity).

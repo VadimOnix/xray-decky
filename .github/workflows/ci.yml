@@ -57,7 +57,7 @@ jobs:
           LISTING=$(unzip -l "$ZIP")
           ! echo "$LISTING" | grep -q "${NAME}/backend/" \
             || (echo "::error::${ZIP} has a top-level backend/ entry" && exit 1)
-          for f in dist/index.js main.py package.json plugin.json LICENSE \
+          for f in dist/index.js main.py package.json plugin.json LICENSE THIRD_PARTY_NOTICES.md \
                    recover.sh py_modules/backend/__init__.py py_modules/backend/src/__init__.py \
                    py_modules/backend/src/xray_version.json static/admin.html; do
             echo "$LISTING" | grep -q "${NAME}/${f}" \
