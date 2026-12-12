@@ -78,7 +78,9 @@ export const QRImportBlock: FC<QRImportBlockProps> = ({ helpTopicQr, helpTopicLa
     );
   }
 
-  const importUrl = urlInfo.baseUrl.replace(/\/$/, '') + urlInfo.path;
+  const baseImportUrl = urlInfo.baseUrl.replace(/\/$/, '') + urlInfo.path;
+  const importUrl =
+    baseImportUrl + (urlInfo.token ? `#token=${encodeURIComponent(urlInfo.token)}` : '');
 
   return (
     <div>
@@ -122,8 +124,25 @@ export const QRImportBlock: FC<QRImportBlockProps> = ({ helpTopicQr, helpTopicLa
               fontFamily: 'monospace',
             }}
           >
-            {importUrl}
+            {baseImportUrl}
           </p>
+          {urlInfo.token && (
+            <>
+              <span style={{ fontSize: '13px', color: '#c7d5e0' }}>{t('qr.token')}</span>
+              <p
+                style={{
+                  fontSize: '14px',
+                  color: '#a1cd44',
+                  wordBreak: 'break-all',
+                  fontFamily: 'monospace',
+                  marginTop: '2px',
+                  marginBottom: 0,
+                }}
+              >
+                {urlInfo.token}
+              </p>
+            </>
+          )}
         </div>
       </Focusable>
     </div>

@@ -101,7 +101,7 @@ export const AdminPanelBlock: FC<AdminPanelBlockProps> = ({ helpTopic }) => {
   const adminUrl =
     urlInfo.baseUrl.replace(/\/$/, '') +
     urlInfo.path +
-    '?token=' +
+    '#token=' +
     encodeURIComponent(urlInfo.token);
 
   return (
