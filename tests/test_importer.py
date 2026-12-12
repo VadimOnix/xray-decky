@@ -40,8 +40,19 @@ def _run(coro):
     return asyncio.run(coro)
 
 
-def _patched_fetch(body, userinfo=None):
-    async def fake_fetch(_url, timeout=importer.FETCH_TIMEOUT):
+def _patched_fetch(body, userinfo=None, captured=None):
+    async def fake_fetch(
+        url, timeout=importer.FETCH_TIMEOUT, hwid=None, allow_interface_bypass=True
+    ):
+        if captured is not None:
+            captured.append(
+                {
+                    "url": url,
+                    "timeout": timeout,
+                    "hwid": hwid,
+                    "allow_interface_bypass": allow_interface_bypass,
+                }
+            )
         return importer.SubscriptionResponse(body, userinfo)
 
     return patch.object(importer, "fetch_subscription", fake_fetch)
@@ -117,7 +128,7 @@ def test_import_subscription_stores_userinfo():
 
 
 def _failing_aiohttp(calls):
-    async def fake(_url, _timeout, proxy=None):
+    async def fake(_url, _timeout, proxy=None, hwid=None):
         calls.append(proxy)
         raise OSError("stalled")
 
@@ -143,7 +154,7 @@ def _bypass_via(interface):
 def test_fetch_falls_back_to_proxy_then_curl():
     aiohttp_calls, curl_calls = [], []
 
-    async def fake_curl(_url, _timeout, interface=None):
+    async def fake_curl(_url, _timeout, interface=None, hwid=None):
         curl_calls.append(interface)
         return importer.SubscriptionResponse(LINK_A, None)
 
@@ -163,12 +174,12 @@ def test_fetch_falls_back_to_proxy_then_curl():
 
 
 def test_fetch_proxy_success_skips_curl():
-    async def fake_aiohttp(_url, _timeout, proxy=None):
+    async def fake_aiohttp(_url, _timeout, proxy=None, hwid=None):
         if proxy is None:
             raise OSError("stalled")
         return importer.SubscriptionResponse(LINK_A, None)
 
-    async def fake_curl(_url, _timeout, interface=None):
+    async def fake_curl(_url, _timeout, interface=None, hwid=None):
         raise AssertionError("curl must not run when the proxy path succeeds")
 
     with _no_bypass():
@@ -182,7 +193,7 @@ def test_fetch_proxy_success_skips_curl():
 
 
 def test_fetch_all_attempts_failing_returns_none():
-    async def fake_curl(_url, _timeout, interface=None):
+    async def fake_curl(_url, _timeout, interface=None, hwid=None):
         return importer.SubscriptionResponse(None, None)
 
     with _no_bypass():
@@ -199,20 +210,13 @@ def test_fetch_all_attempts_failing_returns_none():
 
 
 def test_fetch_bypasses_tunnel_via_physical_interface():
-    """
-    With TUN mode up, ``default dev xray0 metric 100`` outranks the physical
-    default, so the plain aiohttp GET and the plain curl GET both enter the
-    tunnel and fail together. The interface-bound attempt is the only one that
-    leaves the Deck over wlan0 — it must run, and run before the tunnel-only
-    local-proxy attempt.
-    """
     order, curl_calls = [], []
 
-    async def fake_aiohttp(_url, _timeout, proxy=None):
+    async def fake_aiohttp(_url, _timeout, proxy=None, hwid=None):
         order.append(f"aiohttp:{proxy}")
         raise OSError("Network is unreachable")
 
-    async def fake_curl(_url, _timeout, interface=None):
+    async def fake_curl(_url, _timeout, interface=None, hwid=None):
         order.append(f"curl:{interface}")
         curl_calls.append(interface)
         if interface == "wlan0":
@@ -228,22 +232,16 @@ def test_fetch_bypasses_tunnel_via_physical_interface():
 
     assert response.body == LINK_A
     assert curl_calls == ["wlan0"]
-    # Bypass is attempted right after the plain GET, before the proxy path.
     assert order == ["aiohttp:None", "curl:wlan0"]
 
 
 def test_fetch_still_tries_tunnel_when_bypass_fails():
-    """
-    Mirror case: the subscription host is blocked by the ISP but reachable
-    through the tunnel. The bypass must not short-circuit the proxy attempt.
-    """
-
-    async def fake_aiohttp(_url, _timeout, proxy=None):
+    async def fake_aiohttp(_url, _timeout, proxy=None, hwid=None):
         if proxy is None:
             raise OSError("blocked")
         return importer.SubscriptionResponse(LINK_B, None)
 
-    async def fake_curl(_url, _timeout, interface=None):
+    async def fake_curl(_url, _timeout, interface=None, hwid=None):
         return importer.SubscriptionResponse(None, None)
 
     with _bypass_via("wlan0"):
@@ -257,10 +255,9 @@ def test_fetch_still_tries_tunnel_when_bypass_fails():
 
 
 def test_fetch_skips_bypass_attempt_when_no_tun_route():
-    """Without a TUN default route the bypass would just duplicate 'direct'."""
     curl_calls = []
 
-    async def fake_curl(_url, _timeout, interface=None):
+    async def fake_curl(_url, _timeout, interface=None, hwid=None):
         curl_calls.append(interface)
         return importer.SubscriptionResponse(None, None)
 
@@ -276,7 +273,7 @@ def test_bypass_detection_failure_does_not_break_fetch():
     async def exploding_bypass():
         raise OSError("ip: command not found")
 
-    async def fake_aiohttp(_url, _timeout, proxy=None):
+    async def fake_aiohttp(_url, _timeout, proxy=None, hwid=None):
         return importer.SubscriptionResponse(LINK_A, None)
 
     with patch.object(importer, "_tunnel_bypass_interface", exploding_bypass):
@@ -395,7 +392,9 @@ def test_curl_passes_url_via_stdin_config_and_locks_protocols():
     assert "--config" in argv and argv[argv.index("--config") + 1] == "-"
     assert "--proto" in argv and argv[argv.index("--proto") + 1] == "=http,https"
     assert "--proto-redir" in argv and argv[argv.index("--proto-redir") + 1] == "=http,https"
-    assert "--max-redirs" in argv and argv[argv.index("--max-redirs") + 1] == "5"
+    # Redirects are followed manually in Python so x-hwid is never leaked cross-origin.
+    assert "-L" not in argv
+    assert "--max-redirs" not in argv
     assert kwargs.get("stdin") == importer.asyncio.subprocess.PIPE
     assert proc.stdin.closed is True
     assert bytes(proc.stdin.buf) == b'url = "https://sub.example.com/s?token=\\"abc\\"\\\\def"\n'
@@ -749,4 +748,307 @@ def test_import_enforces_max_profiles_cap():
         res_sub_full = _run(importer.import_link(store2, "https://sub.example.com/s"))
     assert res_sub_full["success"] is False
     assert "limit" in res_sub_full["error"].lower()
+
+
+# --- Safe pseudonymous x-hwid (Issue #93) & allow_interface_bypass ---
+
+
+def test_hwid_generation_persistence_toggle_and_regenerate(monkeypatch, tmp_path):
+    monkeypatch.setenv("DECKY_USER_HOME", str(tmp_path / "empty-home"))
+    settings = _FakeSettings()
+
+    cfg1 = importer.ensure_hwid_settings(settings)
+    assert cfg1["enabled"] is True
+    assert importer._HWID_RE.fullmatch(cfg1["hwid"])
+    assert importer.get_active_hwid(settings) == cfg1["hwid"]
+
+    # Stable across repeated reads
+    assert importer.ensure_hwid_settings(settings) == cfg1
+
+    # Opt-out disables active header without losing stored id
+    off = importer.set_hwid_enabled(settings, False)
+    assert off == {"enabled": False, "hwid": cfg1["hwid"]}
+    assert importer.get_active_hwid(settings) is None
+
+    # Re-enable restores header
+    on = importer.set_hwid_enabled(settings, True)
+    assert on == {"enabled": True, "hwid": cfg1["hwid"]}
+    assert importer.get_active_hwid(settings) == cfg1["hwid"]
+
+    # Regenerate produces a distinct 32-hex value
+    regen = importer.regenerate_hwid(settings)
+    assert regen["enabled"] is True
+    assert importer._HWID_RE.fullmatch(regen["hwid"])
+    assert regen["hwid"] != cfg1["hwid"]
+
+
+def test_hwid_migrates_once_from_decky_user_home_and_rejects_unsafe_files(
+    monkeypatch, tmp_path
+):
+    from pathlib import Path
+
+    # Simulate plugin running as root (Path.home() -> /root) while Deck user's
+    # workaround file lives under DECKY_USER_HOME/.config/xray-decky/hwid (#53).
+    root_home = tmp_path / "root"
+    root_home.mkdir()
+    deck_home = tmp_path / "deck"
+    hwid_file = deck_home / ".config" / "xray-decky" / "hwid"
+    hwid_file.parent.mkdir(parents=True)
+    legacy_id = "0123456789abcdef0123456789abcdef"
+    hwid_file.write_text(f"{legacy_id}\n", encoding="utf-8")
+
+    monkeypatch.setenv("DECKY_USER_HOME", str(deck_home))
+    monkeypatch.setattr(Path, "home", classmethod(lambda cls: root_home))
+
+    settings = _FakeSettings()
+    cfg = importer.ensure_hwid_settings(settings)
+    assert cfg == {"enabled": True, "hwid": legacy_id}
+
+    # Regenerate MUST NOT re-import the legacy file on subsequent reads.
+    regen = importer.regenerate_hwid(settings)
+    assert regen["hwid"] != legacy_id
+    assert importer.ensure_hwid_settings(settings)["hwid"] == regen["hwid"]
+
+    # Symlink must be rejected!
+    sym_home = tmp_path / "sym-deck"
+    sym_file = sym_home / ".config" / "xray-decky" / "hwid"
+    sym_file.parent.mkdir(parents=True)
+    sym_file.symlink_to(hwid_file)
+    monkeypatch.setenv("DECKY_USER_HOME", str(sym_home))
+    cfg_sym = importer.ensure_hwid_settings(_FakeSettings())
+    assert cfg_sym["hwid"] != legacy_id
+
+    # Oversized (> 64 bytes) or malformed file must be rejected!
+    big_home = tmp_path / "big-deck"
+    big_file = big_home / ".config" / "xray-decky" / "hwid"
+    big_file.parent.mkdir(parents=True)
+    big_file.write_text(legacy_id + (" " * 40), encoding="utf-8")
+    monkeypatch.setenv("DECKY_USER_HOME", str(big_home))
+    cfg_big = importer.ensure_hwid_settings(_FakeSettings())
+    assert cfg_big["hwid"] != legacy_id
+
+    bad_home = tmp_path / "bad-deck"
+    bad_file = bad_home / ".config" / "xray-decky" / "hwid"
+    bad_file.parent.mkdir(parents=True)
+    bad_file.write_text("NOT-A-VALID-HWID", encoding="utf-8")
+    monkeypatch.setenv("DECKY_USER_HOME", str(bad_home))
+    cfg_bad = importer.ensure_hwid_settings(_FakeSettings())
+    assert importer._HWID_RE.fullmatch(cfg_bad["hwid"])
+
+
+def test_hwid_migration_falls_back_to_decky_user_pwd_entry(monkeypatch, tmp_path):
+    from pathlib import Path
+    from types import SimpleNamespace
+    import pwd
+
+    deck_home = tmp_path / "deck-pwd"
+    hwid_file = deck_home / ".config" / "xray-decky" / "hwid"
+    hwid_file.parent.mkdir(parents=True)
+    legacy_id = "fedcba9876543210fedcba9876543210"
+    hwid_file.write_text(legacy_id, encoding="utf-8")
+
+    monkeypatch.delenv("DECKY_USER_HOME", raising=False)
+    monkeypatch.setenv("DECKY_USER", "deck")
+    monkeypatch.setattr(Path, "home", classmethod(lambda cls: tmp_path / "root"))
+    monkeypatch.setattr(
+        pwd, "getpwnam", lambda user: SimpleNamespace(pw_dir=str(deck_home))
+    )
+
+    cfg = importer.ensure_hwid_settings(_FakeSettings())
+    assert cfg["hwid"] == legacy_id
+
+
+def test_should_send_hwid_enforces_https_and_same_origin():
+    hwid = "a" * 32
+    https_origin = importer._url_origin("https://sub.example.com/path")
+    http_origin = importer._url_origin("http://sub.example.com/path")
+
+    # HTTPS same origin (including explicit :443) -> True
+    assert importer._should_send_hwid("https://sub.example.com/next", https_origin, hwid) is True
+    assert importer._should_send_hwid("https://sub.example.com:443/next", https_origin, hwid) is True
+    # Plaintext HTTP initial -> False
+    assert importer._should_send_hwid("http://sub.example.com/path", http_origin, hwid) is False
+    # Cross-origin host -> False
+    assert importer._should_send_hwid("https://other.example.net/next", https_origin, hwid) is False
+    # Different port -> False
+    assert importer._should_send_hwid("https://sub.example.com:8443/next", https_origin, hwid) is False
+    # HTTPS -> HTTP downgrade -> False
+    assert importer._should_send_hwid("http://sub.example.com/next", https_origin, hwid) is False
+    # Invalid HWID -> False
+    assert importer._should_send_hwid("https://sub.example.com/next", https_origin, "bad") is False
+
+
+def test_aiohttp_manual_redirects_preserve_same_origin_hwid_and_strip_cross_origin_and_http():
+    hwid = "0123456789abcdef0123456789abcdef"
+
+    class _FakeResp:
+        def __init__(self, status, headers=None, body=b""):
+            self.status = status
+            self.headers = headers or {}
+            self.charset = "utf-8"
+            self.content = _ChunkedStream([body] if body else [])
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *args):
+            return False
+
+    def _run_scenario(start_url: str, responses):
+        seen_requests = []
+
+        class _Session:
+            def __init__(self, **_kw):
+                pass
+
+            async def __aenter__(self):
+                return self
+
+            async def __aexit__(self, *args):
+                return False
+
+            def get(self, url, headers=None, proxy=None, allow_redirects=True):
+                seen_requests.append(
+                    {
+                        "url": url,
+                        "headers": dict(headers or {}),
+                        "allow_redirects": allow_redirects,
+                    }
+                )
+                return responses.pop(0)
+
+        with patch("aiohttp.ClientSession", _Session):
+            res = _run(importer._fetch_via_aiohttp(start_url, 8.0, hwid=hwid))
+        return seen_requests, res
+
+    reqs, res = _run_scenario(
+        "https://sub.example.com/a",
+        [
+            _FakeResp(302, {"Location": "/b"}),
+            _FakeResp(302, {"Location": "https://cdn.other.com/c"}),
+            _FakeResp(200, {}, LINK_A.encode()),
+        ],
+    )
+    assert res.body == LINK_A
+    assert all(r["allow_redirects"] is False for r in reqs)
+    assert reqs[0]["headers"].get("x-hwid") == hwid
+    assert reqs[1]["headers"].get("x-hwid") == hwid
+    assert "x-hwid" not in reqs[2]["headers"]
+
+    # 2) HTTPS -> HTTP downgrade strips x-hwid.
+    reqs_down, res_down = _run_scenario(
+        "https://sub.example.com/a",
+        [
+            _FakeResp(301, {"Location": "http://sub.example.com/plain"}),
+            _FakeResp(200, {}, LINK_A.encode()),
+        ],
+    )
+    assert res_down.body == LINK_A
+    assert reqs_down[0]["headers"].get("x-hwid") == hwid
+    assert "x-hwid" not in reqs_down[1]["headers"]
+
+    # 3) Plain HTTP initial URL never sends x-hwid.
+    reqs_http, res_http = _run_scenario(
+        "http://sub.example.com/a",
+        [_FakeResp(200, {}, LINK_A.encode())],
+    )
+    assert res_http.body == LINK_A
+    assert "x-hwid" not in reqs_http[0]["headers"]
+
+
+def test_curl_passes_hwid_via_stdin_only_and_strips_on_cross_origin_redirect(capsys):
+    hwid = "abcdef0123456789abcdef0123456789"
+    hop_records = []
+    hop_outputs = [
+        b"HTTP/1.1 302 Found\r\nLocation: /same\r\n\r\n",
+        b"HTTP/1.1 302 Found\r\nLocation: https://other.example.net/final\r\n\r\n",
+        b"HTTP/1.1 200 OK\r\n\r\n" + LINK_A.encode(),
+    ]
+
+    class _HopProc:
+        def __init__(self, payload: bytes):
+            self.returncode = None
+            self.stdin = _FakeStdin()
+            self.stdout = _ChunkedStream([payload])
+
+        def kill(self):
+            self.returncode = -9
+
+        async def wait(self):
+            if self.returncode is None:
+                self.returncode = 0
+            return self.returncode
+
+    async def fake_exec(*args, **kwargs):
+        proc = _HopProc(hop_outputs.pop(0))
+        hop_records.append((list(args), proc))
+        return proc
+
+    with patch("shutil.which", lambda _n: "/usr/bin/curl"):
+        with patch("asyncio.create_subprocess_exec", fake_exec):
+            res = _run(
+                importer._fetch_via_curl("https://sub.example.com/start", 8.0, hwid=hwid)
+            )
+
+    assert res.body == LINK_A
+    assert len(hop_records) == 3
+    # HWID must NEVER appear in argv or stdout/stderr logs!
+    for argv, _ in hop_records:
+        assert all(hwid not in a for a in argv)
+        assert "-L" not in argv
+    captured = capsys.readouterr()
+    assert hwid not in captured.out and hwid not in captured.err
+
+    # Hop 1 & 2 (same HTTPS origin) include stdin header; Hop 3 (cross-origin) omits it!
+    assert f'header = "x-hwid: {hwid}"\n'.encode() in bytes(hop_records[0][1].stdin.buf)
+    assert f'header = "x-hwid: {hwid}"\n'.encode() in bytes(hop_records[1][1].stdin.buf)
+    assert b"x-hwid" not in bytes(hop_records[2][1].stdin.buf)
+
+
+def test_fetch_and_import_respect_allow_interface_bypass_false_and_pass_active_hwid(
+    monkeypatch, tmp_path
+):
+    monkeypatch.setenv("DECKY_USER_HOME", str(tmp_path / "no-legacy"))
+
+    # 1) fetch_subscription skips unmarked curl --interface when allow_interface_bypass=False
+    curl_interfaces = []
+    aio_calls = []
+
+    async def fake_aio(_url, _timeout, proxy=None, hwid=None):
+        aio_calls.append((proxy, hwid))
+        if proxy is None:
+            raise OSError("direct failed")
+        return importer.SubscriptionResponse(LINK_A, None)
+
+    async def fake_curl(_url, _timeout, interface=None, hwid=None):
+        curl_interfaces.append(interface)
+        return importer.SubscriptionResponse(None, None)
+
+    with _bypass_via("wlan0"):
+        with patch.object(importer, "_fetch_via_aiohttp", fake_aio):
+            with patch.object(importer, "_fetch_via_curl", fake_curl):
+                res = _run(
+                    importer.fetch_subscription(
+                        "https://sub.example.com/s",
+                        hwid="a" * 32,
+                        allow_interface_bypass=False,
+                    )
+                )
+    assert res.body == LINK_A
+    assert curl_interfaces == []
+    assert aio_calls == [(None, "a" * 32), (importer._LOCAL_HTTP_PROXY, "a" * 32)]
+
+    # 2) import_link forwards active HWID & allow_interface_bypass from store.settings
+    store = _store()
+    captured = []
+    with _patched_fetch(LINK_A, captured=captured):
+        res_imp = _run(
+            importer.import_link(
+                store, "https://sub.example.com/s", allow_interface_bypass=False
+            )
+        )
+    assert res_imp["success"] is True
+    assert captured[0]["hwid"] == importer.get_active_hwid(store.settings)
+    assert captured[0]["allow_interface_bypass"] is False
+
 

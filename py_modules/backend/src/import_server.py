@@ -34,6 +34,7 @@ def create_import_app(
     on_vless_saved: Optional[Callable[[], Awaitable[None]]] = None,
     get_import_token: Optional[Callable[[], str]] = None,
     rate_limiter: Optional[RateLimiter] = None,
+    is_kill_switch_armed: Optional[Callable[[], bool]] = None,
 ) -> web.Application:
     """Create aiohttp app for import page. static_dir: path to backend/static."""
     app = web.Application(
@@ -114,7 +115,10 @@ def create_import_app(
         try:
             store = ProfileStore(settings)
             first_import = not store.list_profiles()
-            result = await import_link(store, link)
+            armed = bool(is_kill_switch_armed()) if is_kill_switch_armed else False
+            result = await import_link(
+                store, link, allow_interface_bypass=not armed
+            )
             if not result.get("success", False):
                 return web.json_response(
                     {

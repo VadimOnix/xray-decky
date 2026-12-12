@@ -871,6 +871,19 @@ body {
   color: var(--muted);
 }
 
+.hwid-meta {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin-top: 6px;
+}
+
+.hwid-value {
+  font-size: 12px;
+  overflow-wrap: anywhere;
+}
+
 .option-note {
   margin: 10px 0 0;
   font-size: 13px;

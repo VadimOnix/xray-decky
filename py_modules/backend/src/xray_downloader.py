@@ -327,6 +327,10 @@ def download_xray(
     target_dir = Path(target_dir)
     try:
         target_dir.mkdir(parents=True, exist_ok=True)
+        # Sweep stale staging directories left behind by an earlier crash/SIGKILL
+        # (download_xray is serialized under _binary_lock).
+        for stale in target_dir.glob(".xray-stage-*"):
+            shutil.rmtree(stale, ignore_errors=True)
         # Stage directly inside target_dir to guarantee same-filesystem
         # os.replace() (no EXDEV) and detect read-only dirs before downloading.
         stage_dir = Path(

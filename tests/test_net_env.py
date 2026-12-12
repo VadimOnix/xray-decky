@@ -117,3 +117,162 @@ def test_client_ssl_context_is_cached():
         assert first is second
     finally:
         net_env.client_ssl_context.cache_clear()
+
+
+# --- shared firewall/routing constants & helpers ---
+
+
+def test_shared_network_constants():
+    assert net_env.PROXY_FWMARK == 0x5852
+    assert net_env.PROXY_FWMARK_HEX == "0x5852"
+    assert net_env.TUN_INTERFACE == "xray0"
+    assert net_env.TUN_DNS_TARGET == "1.1.1.1"
+    # CGNAT 100.64.0.0/10 must be DNATed for DNS, NEVER permitted in LAN kill switch!
+    assert "100.64.0.0/10" in net_env.PRIVATE_DNS_IPV4_CIDRS
+    assert "100.64.0.0/10" not in net_env.LAN_IPV4_CIDRS
+    assert "224.0.0.0/4" in net_env.LAN_IPV4_CIDRS
+    assert "255.255.255.255/32" in net_env.LAN_IPV4_CIDRS
+    assert "ff02::/16" in net_env.LAN_IPV6_CIDRS
+
+
+def test_is_ip_literal():
+    assert net_env.is_ip_literal("1.2.3.4") is True
+    assert net_env.is_ip_literal("2001:db8::1") is True
+    assert net_env.is_ip_literal("[2001:db8::1]") is True
+    assert net_env.is_ip_literal("vpn.example.com") is False
+    assert net_env.is_ip_literal("fe80::1%wlan0") is False
+    assert net_env.is_ip_literal("") is False
+    assert net_env.is_ip_literal(None) is False
+
+
+def test_system_bootstrap_dns_prefers_systemd_resolve_filters_loopback_and_orders_v4_first(
+    tmp_path,
+):
+    systemd_conf = tmp_path / "systemd-resolv.conf"
+    etc_conf = tmp_path / "etc-resolv.conf"
+
+    systemd_conf.write_text(
+        "# generated\n"
+        "nameserver 127.0.0.53\n"
+        "nameserver ::1\n"
+        "nameserver 0.0.0.0\n"
+        "nameserver fe80::1%wlan0\n"
+        "nameserver 2001:4860:4860::8888\n"
+        "nameserver 192.168.1.1\n"
+        "nameserver 192.168.1.1\n"
+        "nameserver 9.9.9.9\n"
+        "nameserver not-an-ip\n"
+    )
+    etc_conf.write_text("nameserver 8.8.4.4\n")
+
+    # Prefers first usable file, orders IPv4 ahead of IPv6, deduplicates.
+    assert net_env.system_bootstrap_dns([str(systemd_conf), str(etc_conf)]) == [
+        "192.168.1.1",
+        "9.9.9.9",
+        "2001:4860:4860::8888",
+    ]
+
+    # Falls back to second file when first has only loopback.
+    systemd_conf.write_text("nameserver 127.0.0.53\n")
+    assert net_env.system_bootstrap_dns([str(systemd_conf), str(etc_conf)]) == [
+        "8.8.4.4"
+    ]
+
+    # Falls back to public defaults when no usable nameserver exists.
+    etc_conf.write_text("nameserver 127.0.0.53\n")
+    assert net_env.system_bootstrap_dns([str(systemd_conf), str(etc_conf)]) == [
+        "1.1.1.1",
+        "8.8.8.8",
+    ]
+
+
+def test_is_iptables_unavailable_handles_legacy_and_nft():
+    assert net_env.is_iptables_unavailable(127, "ip6tables not found") is True
+    assert net_env.is_iptables_unavailable(3, "modprobe failed") is True
+    assert net_env.is_iptables_unavailable(
+        1, "ip6tables v1.8.10 (nf_tables): Table does not exist (do you need to insmod?)"
+    ) is True
+    assert net_env.is_iptables_unavailable(
+        1, "ip6tables: Address family not supported by protocol"
+    ) is True
+    assert net_env.is_iptables_unavailable(
+        1, "iptables: can't initialize iptables table `nat'"
+    ) is True
+    # Missing custom chain (-F/-C on nonexistent chain) must NEVER be misread
+    # as an unavailable table/family!
+    assert net_env.is_iptables_unavailable(
+        1, "iptables: No chain/target/match by that name."
+    ) is False
+    assert net_env.is_iptables_unavailable(
+        1, "ip6tables: No chain/target/match by that name."
+    ) is False
+    assert net_env.is_iptables_unavailable(
+        1, "ip6tables v1.8.10: Couldn't load match `mark': unknown extension"
+    ) is False
+    assert net_env.is_iptables_unavailable(0, "") is False
+    assert net_env.is_iptables_unavailable(1, "Permission denied") is False
+
+
+def test_run_iptables_cleans_env_prepends_lock_wait_and_reaps_timeout(monkeypatch):
+    import asyncio
+
+    captured = {}
+
+    class _OkProc:
+        returncode = 0
+
+        async def communicate(self):
+            return b"", b""
+
+    async def fake_exec(*args, **kwargs):
+        captured["args"] = list(args)
+        captured["env"] = kwargs.get("env")
+        return _OkProc()
+
+    monkeypatch.setenv("LD_LIBRARY_PATH", "/tmp/_MEI")
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", fake_exec)
+    rc, err = asyncio.run(net_env.run_iptables("iptables", ["-L", "OUTPUT"]))
+    assert rc == 0 and err == ""
+    assert captured["args"] == ["iptables", "-w", "5", "-L", "OUTPUT"]
+    assert "LD_LIBRARY_PATH" not in captured["env"]
+
+    # FileNotFoundError -> rc 127
+    async def missing_exec(*_args, **_kwargs):
+        raise FileNotFoundError("no binary")
+
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", missing_exec)
+    rc_missing, _ = asyncio.run(net_env.run_iptables("ip6tables", ["-L"]))
+    assert rc_missing == 127
+
+    # Timeout -> kill + wait
+    class _HungProc:
+        returncode = None
+        killed = False
+        waited = False
+
+        async def communicate(self):
+            await asyncio.sleep(10)
+            return b"", b""
+
+        def kill(self):
+            self.killed = True
+            self.returncode = -9
+
+        async def wait(self):
+            self.waited = True
+            return self.returncode
+
+    hung = _HungProc()
+
+    async def hung_exec(*_args, **_kwargs):
+        return hung
+
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", hung_exec)
+    rc_to, err_to = asyncio.run(
+        net_env.run_iptables("iptables", ["-L"], timeout=0.05)
+    )
+    assert rc_to != 0
+    assert hung.killed is True
+    assert hung.waited is True
+    assert "timed out" in err_to.lower()
+

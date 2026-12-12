@@ -313,3 +313,32 @@ def _async_return(value):
         return value
 
     return _fn
+
+
+def test_import_server_disables_interface_bypass_when_kill_switch_armed(monkeypatch):
+    from backend.src import import_server
+
+    settings = _FakeSettings()
+    captured = {}
+
+    async def fake_import_link(store, link, *, allow_interface_bypass=True):
+        captured["allow_interface_bypass"] = allow_interface_bypass
+        return {"success": True, "error": None, "config": {}, "profileCount": 1}
+
+    monkeypatch.setattr(import_server, "import_link", fake_import_link)
+
+    async def scenario():
+        app = create_import_app(
+            settings, STATIC_DIR, is_kill_switch_armed=lambda: True
+        )
+        async with TestClient(TestServer(app)) as client:
+            resp = await client.post(
+                "/import",
+                json={"link": LINK},
+                headers={"X-Import-Token": ensure_import_token(settings)},
+            )
+            assert resp.status == 200
+        assert captured["allow_interface_bypass"] is False
+
+    asyncio.run(scenario())
+

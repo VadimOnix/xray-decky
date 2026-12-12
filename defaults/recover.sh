@@ -12,6 +12,8 @@
 set -u
 
 CHAIN="XRAY_KILLSWITCH"
+TUN_IPV6_CHAIN="XRAY_TUN_IPV6_BLOCK"
+TUN_DNS_CHAIN="XRAY_TUN_DNS"
 TUN_IF="xray0"
 
 if [ "$(id -u)" -ne 0 ]; then
@@ -28,8 +30,8 @@ fi
 
 echo "== xray-decky network recovery =="
 
-# 1. Remove the kill switch chain (IPv4 + IPv6). Unhook every reference
-#    from OUTPUT first, then flush and delete the chain itself.
+# 1. Remove the kill switch chain (IPv4 + IPv6) and TUN privacy/DNS chains.
+#    Unhook every reference from OUTPUT first, then flush and delete each chain.
 for fw in iptables ip6tables; do
   if command -v "$fw" >/dev/null 2>&1; then
     while "$fw" -w 5 -C OUTPUT -j "$CHAIN" 2>/dev/null; do
@@ -40,6 +42,24 @@ for fw in iptables ip6tables; do
     echo "  [$fw] kill switch chain removed (if it existed)"
   fi
 done
+
+if command -v ip6tables >/dev/null 2>&1; then
+  while ip6tables -w 5 -C OUTPUT -j "$TUN_IPV6_CHAIN" 2>/dev/null; do
+    ip6tables -w 5 -D OUTPUT -j "$TUN_IPV6_CHAIN" 2>/dev/null || break
+  done
+  ip6tables -w 5 -F "$TUN_IPV6_CHAIN" 2>/dev/null || true
+  ip6tables -w 5 -X "$TUN_IPV6_CHAIN" 2>/dev/null || true
+  echo "  [ip6tables] TUN IPv6 block chain removed (if it existed)"
+fi
+
+if command -v iptables >/dev/null 2>&1; then
+  while iptables -w 5 -t nat -C OUTPUT -j "$TUN_DNS_CHAIN" 2>/dev/null; do
+    iptables -w 5 -t nat -D OUTPUT -j "$TUN_DNS_CHAIN" 2>/dev/null || break
+  done
+  iptables -w 5 -t nat -F "$TUN_DNS_CHAIN" 2>/dev/null || true
+  iptables -w 5 -t nat -X "$TUN_DNS_CHAIN" 2>/dev/null || true
+  echo "  [iptables/nat] TUN DNS redirect chain removed (if it existed)"
+fi
 
 # 2. Remove TUN routing (current default-route scheme + legacy fwmark rules).
 ip route del default dev "$TUN_IF" 2>/dev/null || true

@@ -982,6 +982,300 @@ def test_set_active_profile_refuses_pre_1_12_singbox_when_upgrade_fails(
     asyncio.run(scenario())
 
 
+def test_proactive_tun_kill_switch_arming_status_split_and_disconnect_disarm(
+    plugin_module, monkeypatch
+):
+    module = plugin_module
+    plugin = module.Plugin()
+    module.settings.setSetting("tunMode", {"enabled": True, "hasPrivileges": True})
+    module.settings.setSetting("killSwitch", {"enabled": True, "isActive": False})
+
+    order = []
+
+    async def fake_ks_activate(pid):
+        order.append(("ks_activate", pid))
+        module.kill_switch.is_active = True
+        module.kill_switch.xray_process_id = pid
+        return {"success": True, "activatedAt": 123}
+
+    async def fake_ks_deactivate():
+        order.append(("ks_deactivate",))
+        module.kill_switch.is_active = False
+        module.kill_switch.xray_process_id = None
+        return {"success": True}
+
+    async def fake_start(_cfg):
+        order.append(("core_start",))
+        return {"success": True, "processId": 777}
+
+    async def fake_setup_route():
+        order.append(("tun_route",))
+        return {"success": True}
+
+    monkeypatch.setattr(module.kill_switch, "activate", fake_ks_activate)
+    monkeypatch.setattr(module.kill_switch, "deactivate", fake_ks_deactivate)
+    monkeypatch.setattr(module.tun_manager, "get_physical_interface", AsyncMock(return_value="wlan0"))
+    monkeypatch.setattr(module.tun_manager, "setup_system_route", fake_setup_route)
+    monkeypatch.setattr(module.tun_manager, "remove_system_route", AsyncMock(return_value={"success": True}))
+    monkeypatch.setattr(module.tun_manager, "cleanup_tun_interface", AsyncMock(return_value={"success": True}))
+    monkeypatch.setattr(module.system_proxy_manager, "set_system_proxy", AsyncMock(return_value={"success": True}))
+    monkeypatch.setattr(module.system_proxy_manager, "clear_system_proxy", AsyncMock(return_value={"success": True}))
+    monkeypatch.setattr(module.xray_manager, "generate_config", lambda *a: "/tmp/c.json")
+    monkeypatch.setattr(module.xray_manager, "start", fake_start)
+    monkeypatch.setattr(module.xray_manager, "stop", AsyncMock(return_value={"success": True}))
+    monkeypatch.setattr(plugin, "_start_supervisor", lambda *a: None)
+
+    async def scenario():
+        res = await plugin.toggle_connection(True)
+        assert res["success"] is True
+        # Kill switch armed BEFORE core start and BEFORE TUN route (so IPv6 block lands at OUTPUT 1).
+        assert order == [("ks_activate", 0), ("core_start",), ("tun_route",)]
+        assert module.kill_switch.is_active is True
+        assert module.kill_switch.xray_process_id == 777
+
+        # UI/API status separates armed (True) from blocking isActive (False)!
+        ks_status = await plugin.get_kill_switch_status()
+        assert ks_status["enabled"] is True
+        assert ks_status["isActive"] is False
+        assert ks_status["armed"] is True
+
+        # Intentional Disconnect cleanly disarms proactive kill switch.
+        disc = await plugin.toggle_connection(False)
+        assert disc["success"] is True
+        assert disc["status"] == "disconnected"
+        assert ("ks_deactivate",) in order
+        assert module.kill_switch.is_active is False
+
+    asyncio.run(scenario())
+
+
+def test_initial_connect_failure_rolls_back_proactive_arm_while_blocked_stays_fail_closed(
+    plugin_module, monkeypatch
+):
+    module = plugin_module
+    plugin = module.Plugin()
+    module.settings.setSetting("tunMode", {"enabled": True, "hasPrivileges": True})
+    module.settings.setSetting("killSwitch", {"enabled": True, "isActive": False})
+
+    ks_activate = AsyncMock(side_effect=lambda pid: (setattr(module.kill_switch, "is_active", True), {"success": True})[1])
+    ks_deactivate = AsyncMock(side_effect=lambda: (setattr(module.kill_switch, "is_active", False), {"success": True})[1])
+    monkeypatch.setattr(module.kill_switch, "activate", ks_activate)
+    monkeypatch.setattr(module.kill_switch, "deactivate", ks_deactivate)
+    monkeypatch.setattr(module.tun_manager, "get_physical_interface", AsyncMock(return_value="wlan0"))
+    monkeypatch.setattr(module.xray_manager, "generate_config", lambda *a: "/tmp/c.json")
+    monkeypatch.setattr(
+        module.xray_manager,
+        "start",
+        AsyncMock(return_value={"success": False, "error": "boom"}),
+    )
+
+    # 1) Initial connect failure from DISCONNECTED -> rolls back proactive arming!
+    res1 = asyncio.run(plugin.toggle_connection(True))
+    assert res1["success"] is False
+    ks_deactivate.assert_awaited_once()
+    assert get_connection_state().status == ConnectionStatus.ERROR
+
+    # 2) Reconnect failure from BLOCKED -> stays fail-closed in BLOCKED, NEVER deactivates!
+    ks_deactivate.reset_mock()
+    module.kill_switch.is_active = True
+    module.settings.setSetting("killSwitch", {"enabled": True, "isActive": True})
+    get_connection_state().set_blocked()
+
+    res2 = asyncio.run(plugin.toggle_connection(True))
+    assert res2["success"] is False
+    ks_deactivate.assert_not_awaited()
+    assert get_connection_state().status == ConnectionStatus.BLOCKED
+    assert module.settings.getSetting("killSwitch")["isActive"] is True
+    assert module.settings.getSetting("connectionState")["status"] == "blocked"
+
+
+def test_set_active_profile_keeps_armed_and_fails_closed_on_reconnect_failure(
+    plugin_module, monkeypatch
+):
+    module = plugin_module
+    p2_id = module.profile_store.add(
+        {
+            "protocol": "trojan",
+            "core": "xray",
+            "password": "pw",
+            "address": "bad.example.com",
+            "port": 443,
+            "network": "tcp",
+            "security": "tls",
+            "isValid": True,
+            "configType": "single",
+        },
+        make_active=False,
+    )
+    plugin = module.Plugin()
+    module.settings.setSetting("tunMode", {"enabled": True, "hasPrivileges": True})
+    module.settings.setSetting("killSwitch", {"enabled": True, "isActive": False})
+
+    start_calls = {"n": 0}
+
+    async def start_once_then_fail(_cfg):
+        start_calls["n"] += 1
+        if start_calls["n"] == 1:
+            return {"success": True, "processId": 500}
+        return {"success": False, "error": "server unreachable"}
+
+    ks_deactivate = AsyncMock(return_value={"success": True})
+    monkeypatch.setattr(
+        module.kill_switch,
+        "activate",
+        AsyncMock(side_effect=lambda pid: (setattr(module.kill_switch, "is_active", True), {"success": True})[1]),
+    )
+    monkeypatch.setattr(module.kill_switch, "deactivate", ks_deactivate)
+    monkeypatch.setattr(module.tun_manager, "get_physical_interface", AsyncMock(return_value="wlan0"))
+    monkeypatch.setattr(module.tun_manager, "setup_system_route", AsyncMock(return_value={"success": True}))
+    monkeypatch.setattr(module.tun_manager, "remove_system_route", AsyncMock(return_value={"success": True}))
+    monkeypatch.setattr(module.tun_manager, "cleanup_tun_interface", AsyncMock(return_value={"success": True}))
+    monkeypatch.setattr(module.system_proxy_manager, "set_system_proxy", AsyncMock(return_value={"success": True}))
+    monkeypatch.setattr(module.system_proxy_manager, "clear_system_proxy", AsyncMock(return_value={"success": True}))
+    monkeypatch.setattr(module.xray_manager, "generate_config", lambda *a: "/tmp/c.json")
+    monkeypatch.setattr(module.xray_manager, "start", start_once_then_fail)
+    monkeypatch.setattr(module.xray_manager, "stop", AsyncMock(return_value={"success": True}))
+    monkeypatch.setattr(plugin, "_start_supervisor", lambda *a: None)
+
+    async def scenario():
+        conn = await plugin.toggle_connection(True)
+        assert conn["success"] is True
+        assert module.kill_switch.is_active is True
+
+        # Switch while armed -> reconnect fails -> MUST stay fail-closed in BLOCKED!
+        sw = await plugin.set_active_profile(p2_id)
+        assert sw["success"] is True
+        assert sw["reconnected"] is False
+        ks_deactivate.assert_not_awaited()
+        assert module.kill_switch.is_active is True
+        assert get_connection_state().status == ConnectionStatus.BLOCKED
+        assert module.settings.getSetting("killSwitch")["isActive"] is True
+        assert module.settings.getSetting("connectionState")["status"] == "blocked"
+
+    asyncio.run(scenario())
+
+
+def test_live_toggle_kill_switch_while_connected_in_tun_arms_and_reorders_ipv6_block(
+    plugin_module, monkeypatch
+):
+    module = plugin_module
+    plugin = module.Plugin()
+    module.settings.setSetting("tunMode", {"enabled": True, "hasPrivileges": True})
+    module.settings.setSetting("killSwitch", {"enabled": False, "isActive": False})
+    get_connection_state().set_connected(4321, "/tmp/c.json", {"address": "a"})
+
+    events = []
+
+    async def fake_activate(pid):
+        events.append(("activate", pid))
+        module.kill_switch.is_active = True
+        return {"success": True}
+
+    async def fake_ipv6_first():
+        events.append(("ipv6_first",))
+
+    async def fake_deactivate():
+        events.append(("deactivate",))
+        module.kill_switch.is_active = False
+        return {"success": True}
+
+    core_stop = AsyncMock(return_value={"success": True})
+    monkeypatch.setattr(module.kill_switch, "activate", fake_activate)
+    monkeypatch.setattr(module.kill_switch, "deactivate", fake_deactivate)
+    monkeypatch.setattr(module.tun_manager, "ensure_ipv6_block_first", fake_ipv6_first)
+    monkeypatch.setattr(module.xray_manager, "stop", core_stop)
+
+    async def scenario():
+        on_res = await plugin.toggle_kill_switch(True)
+        assert on_res["success"] is True
+        assert events == [("activate", 4321), ("ipv6_first",)]
+        st = await plugin.get_kill_switch_status()
+        assert st["enabled"] is True and st["isActive"] is False and st["armed"] is True
+
+        # Disabling while CONNECTED disarms without dropping the live proxy core.
+        off_res = await plugin.toggle_kill_switch(False)
+        assert off_res["success"] is True
+        assert events[-1] == ("deactivate",)
+        core_stop.assert_not_awaited()
+        assert get_connection_state().status == ConnectionStatus.CONNECTED
+
+    asyncio.run(scenario())
+
+
+def test_blocked_state_guards_management_ops_and_short_circuits_downloads(
+    plugin_module, monkeypatch, tmp_path
+):
+    module = plugin_module
+    plugin = module.Plugin()
+    get_connection_state().set_blocked()
+    module.settings.setSetting("killSwitch", {"enabled": True, "isActive": True})
+
+    # None of the underlying network helpers should be called while BLOCKED.
+    latency_mock = AsyncMock()
+    refresh_mock = AsyncMock()
+    monkeypatch.setattr(module, "test_profiles", latency_mock)
+    monkeypatch.setattr(module, "refresh_subscription_flow", refresh_mock)
+    monkeypatch.setattr(
+        module.xray_downloader,
+        "ensure_xray_binary",
+        lambda *_a, **_kw: (_ for _ in ()).throw(AssertionError("should not download while blocked")),
+    )
+    # Point at missing binary so _ensure_xray_binary would otherwise try to download.
+    module.xray_manager.xray_binary_path = str(tmp_path / "missing-xray")
+
+    async def scenario():
+        r_ping = await plugin.test_profiles_latency()
+        assert r_ping["success"] is False and "unblock" in r_ping["error"].lower()
+
+        r_ref = await plugin.refresh_subscription()
+        assert r_ref["success"] is False and "unblock" in r_ref["error"].lower()
+
+        r_upd = await plugin.check_updates()
+        assert r_upd["success"] is False and "unblock" in r_upd["error"].lower()
+
+        r_imp = await plugin.import_vless_config("https://sub.example.com/list")
+        assert r_imp["success"] is False and "unblock" in r_imp["error"].lower()
+
+        r_dl = await plugin._ensure_xray_binary()
+        assert r_dl["success"] is False and "unblock" in r_dl["error"].lower()
+
+        latency_mock.assert_not_awaited()
+        refresh_mock.assert_not_awaited()
+
+    asyncio.run(scenario())
+
+
+def test_main_unconditionally_cleans_tun_routes_and_recovers_hooked_chain_after_sigkill(
+    plugin_module, monkeypatch
+):
+    module = plugin_module
+    plugin = module.Plugin()
+    rm_route = AsyncMock(return_value={"success": True})
+    monkeypatch.setattr(module.tun_manager, "remove_system_route", rm_route)
+    monkeypatch.setattr(plugin, "_ensure_xray_binary", AsyncMock(return_value={"success": True}))
+    monkeypatch.setattr(plugin, "_start_import_server", AsyncMock())
+    monkeypatch.setattr(plugin, "_subscription_refresh_loop", AsyncMock())
+
+    # Simulate SIGKILL while proactively armed & CONNECTED: persisted state was
+    # "connected" (killSwitch.isActive=False), yet XRAY_KILLSWITCH is still hooked!
+    module.settings.setSetting("connectionState", {"status": "connected"})
+    module.settings.setSetting("killSwitch", {"enabled": True, "isActive": False})
+    monkeypatch.setattr(module.kill_switch, "is_chain_hooked", AsyncMock(return_value=True))
+
+    async def scenario():
+        await plugin._main()
+        rm_route.assert_awaited_once()
+        assert get_connection_state().status == ConnectionStatus.BLOCKED
+        assert module.kill_switch.is_active is True
+        assert module.settings.getSetting("killSwitch")["isActive"] is True
+        assert module.settings.getSetting("connectionState")["status"] == "blocked"
+        await plugin._cancel_task_attr("_refresh_task")
+        await plugin._cancel_task_attr("_xray_ensure_task")
+
+    asyncio.run(scenario())
+
+
+
 
 
 

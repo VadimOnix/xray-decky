@@ -91,8 +91,11 @@ for _path in (PLUGIN_DIR, PLUGIN_DIR / "py_modules"):
 from settings import SettingsManager
 from backend.src.config_parser import validate_share_link, core_for_protocol
 from backend.src.importer import (
+    ensure_hwid_settings,
     import_link,
     refresh_subscription as refresh_subscription_flow,
+    regenerate_hwid as regenerate_subscription_hwid,
+    set_hwid_enabled,
 )
 from backend.src.error_codes import (
     ErrorCode,
@@ -327,28 +330,47 @@ class Plugin:
         # Remove leftover generated core configs from any prior crash/SIGKILL.
         purge_stale_configs()
 
-        # Load and reconcile persisted connection state against reality.
+        # Unconditionally clean stale TUN routes / XRAY_TUN_DNS / XRAY_TUN_IPV6_BLOCK
+        # left behind by a prior SIGKILL (safe at boot: no proxy core is running).
+        try:
+            await tun_manager.remove_system_route()
+        except Exception as e:
+            print(f"Xray Decky Plugin: startup TUN route cleanup warning: {e}")
+
+        # Load and unconditionally reconcile persisted connection state against
+        # the live kernel XRAY_KILLSWITCH chain (covers SIGKILL while proactively armed).
         from backend.src.connection_manager import load_connection_state_from_settings
 
         load_connection_state_from_settings(settings)
         connection_state = get_connection_state()
         kill_switch_pref = settings.getSetting("killSwitch", {})
-        if (
-            connection_state.status == ConnectionStatus.BLOCKED
-            or kill_switch_pref.get("isActive", False)
-        ):
-            if await kill_switch.is_chain_hooked():
-                connection_state.set_blocked()
-                kill_switch.is_active = True
-            else:
-                if connection_state.status == ConnectionStatus.BLOCKED:
-                    connection_state.set_disconnected()
-                    settings.setSetting(
-                        "connectionState", {"status": "disconnected"}
-                    )
-                if kill_switch_pref.get("isActive", False):
-                    kill_switch_pref["isActive"] = False
-                    settings.setSetting("killSwitch", kill_switch_pref)
+        if await kill_switch.is_chain_hooked():
+            connection_state.set_blocked()
+            kill_switch.is_active = True
+            changed = False
+            if not kill_switch_pref.get("isActive", False):
+                kill_switch_pref["isActive"] = True
+                kill_switch_pref.setdefault("activatedAt", int(time.time()))
+                settings.setSetting("killSwitch", kill_switch_pref)
+                changed = True
+            persisted = settings.getSetting("connectionState", {})
+            if not isinstance(persisted, dict) or persisted.get("status") != "blocked":
+                settings.setSetting("connectionState", {"status": "blocked"})
+                changed = True
+            if changed:
+                settings.commit()
+        else:
+            kill_switch.is_active = False
+            changed = False
+            if connection_state.status == ConnectionStatus.BLOCKED:
+                connection_state.set_disconnected()
+                settings.setSetting("connectionState", {"status": "disconnected"})
+                changed = True
+            if kill_switch_pref.get("isActive", False):
+                kill_switch_pref["isActive"] = False
+                settings.setSetting("killSwitch", kill_switch_pref)
+                changed = True
+            if changed:
                 settings.commit()
 
         # Start import HTTPS server immediately without waiting on any network
@@ -440,6 +462,7 @@ class Plugin:
                         on_vless_saved=_notify_vless_saved,
                         get_import_token=lambda: ensure_import_token(settings),
                         rate_limiter=shared_limiter,
+                        is_kill_switch_armed=lambda: kill_switch.is_active,
                     )
                     # Admin panel shares the same app (port + TLS cert + rate limiter).
                     register_admin_routes(
@@ -452,6 +475,7 @@ class Plugin:
                             "get_vless_config": self.get_vless_config,
                             "import_config": self.import_vless_config,
                             "toggle_tun_mode": self.toggle_tun_mode,
+                            "get_kill_switch_status": self.get_kill_switch_status,
                             "toggle_kill_switch": self.toggle_kill_switch,
                             "deactivate_kill_switch": self.deactivate_kill_switch,
                             "get_profiles": self.get_profiles,
@@ -466,6 +490,9 @@ class Plugin:
                             "get_traffic_stats": self.get_traffic_stats,
                             "check_updates": self.check_updates,
                             "export_profiles": self.export_profiles,
+                            "get_hwid_status": self.get_hwid_status,
+                            "toggle_hwid": self.toggle_hwid,
+                            "regenerate_hwid": self.regenerate_hwid,
                         },
                         token=ensure_admin_token(settings),
                         rate_limiter=shared_limiter,
@@ -523,13 +550,18 @@ class Plugin:
         while True:
             try:
                 await asyncio.sleep(self._REFRESH_TICK_SECONDS)
+                if get_connection_state().status == ConnectionStatus.BLOCKED:
+                    continue
                 subscription = profile_store.get_subscription()
                 if is_refresh_due(subscription, time.time()):
                     print(
                         "Xray Decky Plugin: subscription auto-refresh due, "
                         "re-fetching"
                     )
-                    result = await refresh_subscription_flow(profile_store)
+                    result = await refresh_subscription_flow(
+                        profile_store,
+                        allow_interface_bypass=not kill_switch.is_active,
+                    )
                     if not result.get("success", False):
                         # Deliberately no error detail — the failure string can
                         # be derived from the subscription URL / share links,
@@ -555,6 +587,19 @@ class Plugin:
         async with self._get_binary_lock():
             try:
                 binary_path = Path(xray_manager.xray_binary_path)
+                if (
+                    get_connection_state().status == ConnectionStatus.BLOCKED
+                    and not _xray_is_up_to_date(binary_path)
+                ):
+                    return {
+                        "success": False,
+                        "error": (
+                            "Kill switch is blocking traffic. Unblock traffic "
+                            "before downloading xray-core."
+                        ),
+                        "errorCode": ErrorCode.NETWORK_ERROR,
+                    }
+
                 loop = asyncio.get_running_loop()
                 result = await loop.run_in_executor(
                     None, xray_downloader.ensure_xray_binary, binary_path
@@ -605,6 +650,11 @@ class Plugin:
         Force a (re)download of the xray-core binary into the persistent runtime
         directory, even if a copy already exists. Useful for manual recovery.
         """
+        if get_connection_state().status == ConnectionStatus.BLOCKED:
+            return create_error_response(
+                ErrorCode.NETWORK_ERROR,
+                "Kill switch is blocking traffic. Unblock traffic before downloading xray-core.",
+            )
         async with self._get_binary_lock():
             try:
                 target_dir = _persistent_xray_dir(PLUGIN_DIR)
@@ -635,6 +685,25 @@ class Plugin:
         async with self._get_binary_lock():
             try:
                 binary_path = Path(singbox_manager.binary_path)
+                pinned_sb = singbox_downloader.pinned_version()
+                sb_up_to_date = (
+                    pinned_sb is not None
+                    and singbox_downloader.binary_present(binary_path)
+                    and singbox_downloader.installed_version(binary_path) == pinned_sb
+                )
+                if (
+                    get_connection_state().status == ConnectionStatus.BLOCKED
+                    and not sb_up_to_date
+                ):
+                    return {
+                        "success": False,
+                        "error": (
+                            "Kill switch is blocking traffic. Unblock traffic "
+                            "before downloading sing-box."
+                        ),
+                        "errorCode": ErrorCode.NETWORK_ERROR,
+                    }
+
                 loop = asyncio.get_running_loop()
                 result = await loop.run_in_executor(
                     None, singbox_downloader.ensure_singbox_binary, binary_path
@@ -780,7 +849,20 @@ class Plugin:
             }
         """
         try:
-            result = await import_link(profile_store, url)
+            cleaned = (url or "").strip()
+            if (
+                cleaned.lower().startswith(("http://", "https://"))
+                and get_connection_state().status == ConnectionStatus.BLOCKED
+            ):
+                return create_error_response(
+                    ErrorCode.CONNECTION_ACTIVE,
+                    "Kill switch is blocking traffic. Unblock traffic before importing a subscription URL.",
+                )
+            result = await import_link(
+                profile_store,
+                url,
+                allow_interface_bypass=not kill_switch.is_active,
+            )
             if not result.get("success", False):
                 return create_error_response(
                     ErrorCode.INVALID_URL, result.get("error") or "Import failed"
@@ -910,6 +992,11 @@ class Plugin:
         when requested. Returns per-component current/latest/updateAvailable.
         """
         try:
+            if get_connection_state().status == ConnectionStatus.BLOCKED:
+                return create_error_response(
+                    ErrorCode.CONNECTION_ACTIVE,
+                    "Kill switch is blocking traffic. Unblock traffic before checking for updates.",
+                )
             from backend.src.update_checker import check_updates as _check
 
             components = await _check()
@@ -964,7 +1051,8 @@ class Plugin:
     async def set_active_profile(self, profile_id: str) -> Dict[str, Any]:
         """
         Switch the active profile. If currently connected, reconnects
-        through the newly selected server.
+        through the newly selected server while keeping proactive TUN kill
+        switch armed across the switch (fail-closed if reconnect fails).
 
         Returns:
             { 'success': bool, 'activeId': str, 'reconnected': bool }
@@ -1031,8 +1119,15 @@ class Plugin:
 
                 reconnected = False
                 if was_connected:
-                    await self._disconnect_locked()
-                    result = await self._connect_locked()
+                    tun_pref = settings.getSetting("tunMode", {})
+                    ks_pref = settings.getSetting("killSwitch", {})
+                    keep_armed = bool(
+                        tun_pref.get("enabled", False)
+                        and ks_pref.get("enabled", False)
+                        and kill_switch.is_active
+                    )
+                    await self._disconnect_locked(keep_armed=keep_armed)
+                    result = await self._connect_locked(keep_armed=keep_armed)
                     reconnected = bool(result.get("success", False))
 
                 return create_success_response(
@@ -1085,7 +1180,15 @@ class Plugin:
             { 'success': bool, 'profileCount': int, 'error': str | None }
         """
         try:
-            result = await refresh_subscription_flow(profile_store)
+            if get_connection_state().status == ConnectionStatus.BLOCKED:
+                return create_error_response(
+                    ErrorCode.CONNECTION_ACTIVE,
+                    "Kill switch is blocking traffic. Unblock traffic before refreshing subscriptions.",
+                )
+            result = await refresh_subscription_flow(
+                profile_store,
+                allow_interface_bypass=not kill_switch.is_active,
+            )
             if not result.get("success", False):
                 return create_error_response(
                     ErrorCode.NETWORK_ERROR,
@@ -1146,6 +1249,11 @@ class Plugin:
             { 'success': bool, 'results': { profileId: ms | None } }
         """
         try:
+            if get_connection_state().status == ConnectionStatus.BLOCKED:
+                return create_error_response(
+                    ErrorCode.CONNECTION_ACTIVE,
+                    "Kill switch is blocking traffic. Unblock traffic before testing server latency.",
+                )
             if profile_id is None:
                 profiles = profile_store.list_profiles()
             else:
@@ -1522,15 +1630,23 @@ class Plugin:
                     result.get("processId"), config_file, config
                 )
 
-                # Lift the kill switch we engaged on crash — traffic is safe again.
+                # In TUN mode with kill switch enabled, keep XRAY_KILLSWITCH
+                # proactively armed (just clear the blocking UI flag); otherwise
+                # disarm the reactive crash kill switch now that traffic is safe.
                 kill_switch_pref = settings.getSetting("killSwitch", {})
-                if kill_switch_pref.get("isActive", False):
+                proactive_ks = bool(tun_mode and kill_switch_pref.get("enabled", False))
+                if proactive_ks:
+                    kill_switch.xray_process_id = result.get("processId")
+                    if kill_switch_pref.get("isActive", False):
+                        kill_switch_pref["isActive"] = False
+                        kill_switch_pref["deactivatedAt"] = int(time.time())
+                        settings.setSetting("killSwitch", kill_switch_pref)
+                elif kill_switch_pref.get("isActive", False) or kill_switch.is_active:
                     deactivate_result = await kill_switch.deactivate()
                     if deactivate_result.get("success"):
                         kill_switch_pref["isActive"] = False
                         kill_switch_pref["deactivatedAt"] = int(time.time())
                         settings.setSetting("killSwitch", kill_switch_pref)
-                        settings.commit()
 
                 settings.setSetting(
                     "connectionState",
@@ -1601,7 +1717,7 @@ class Plugin:
         supervisor.start()
 
     # Connection Management
-    async def _connect_locked(self) -> Dict[str, Any]:
+    async def _connect_locked(self, keep_armed: bool = False) -> Dict[str, Any]:
         """Connect proxy core. Caller must hold ``_get_connection_lock()``."""
         global active_core_manager
         connection_state = get_connection_state()
@@ -1627,17 +1743,43 @@ class Plugin:
         # can't start a second proxy process underneath us.
         await self._stop_supervisor()
 
+        kill_switch_pref = settings.getSetting("killSwitch", {})
+        was_blocked = (
+            connection_state.status == ConnectionStatus.BLOCKED
+            or bool(kill_switch_pref.get("isActive", False))
+        )
+        fail_closed = was_blocked or keep_armed
+
+        async def _fail_connect(
+            error_msg: str, error_code: str, *, armed_for_attempt: bool = False
+        ) -> Dict[str, Any]:
+            if fail_closed:
+                # Reconnecting from BLOCKED or switching while armed: never
+                # drop XRAY_KILLSWITCH on failure — stay fail-closed in BLOCKED.
+                connection_state.set_blocked()
+                ks_pref = settings.getSetting("killSwitch", {})
+                ks_pref["isActive"] = True
+                ks_pref.setdefault("activatedAt", int(time.time()))
+                settings.setSetting("killSwitch", ks_pref)
+                settings.setSetting("connectionState", {"status": "blocked"})
+                settings.commit()
+                return create_error_response(error_code, error_msg)
+            if armed_for_attempt:
+                # Roll back proactive arming on an initial connect failure from
+                # DISCONNECTED so the user is not stranded offline.
+                await kill_switch.deactivate()
+            connection_state.set_error(error_msg, error_code)
+            return create_error_response(error_code, error_msg)
+
         # Load and validate config
         config = settings.getSetting("vlessConfig", None)
         if not config:
-            connection_state.set_error("No VLESS config stored", ErrorCode.NO_CONFIG)
-            return create_error_response(ErrorCode.NO_CONFIG)
+            return await _fail_connect("No VLESS config stored", ErrorCode.NO_CONFIG)
 
         if not config.get("isValid", False):
-            connection_state.set_error(
+            return await _fail_connect(
                 "VLESS config is invalid", ErrorCode.INVALID_CONFIG
             )
-            return create_error_response(ErrorCode.INVALID_CONFIG)
 
         required_core = config.get("core") or core_for_protocol(
             config.get("protocol", "vless")
@@ -1660,17 +1802,12 @@ class Plugin:
                 has_privileges = privilege_result.get("hasPrivileges", False)
 
                 if not has_privileges:
-                    connection_state.set_error(
-                        "TUN mode requires elevated privileges",
-                        ErrorCode.PRIVILEGES_INSUFFICIENT,
-                    )
-                    return create_error_response(
-                        ErrorCode.PRIVILEGES_INSUFFICIENT,
+                    return await _fail_connect(
                         "TUN mode requires elevated privileges. Please complete installation steps.",
+                        ErrorCode.PRIVILEGES_INSUFFICIENT,
                     )
 
-            # Track the interface name; xray-core itself creates
-            # xray0 from its TUN inbound config (native since v26.1.23).
+            # Track the interface name; proxy core itself creates xray0.
             await tun_manager.create_tun_interface()
 
         # TUN: get physical interface for sockopt.interface (avoids routing loop)
@@ -1678,14 +1815,25 @@ class Plugin:
             await tun_manager.get_physical_interface() if tun_mode else None
         )
         if tun_mode and not outbound_if:
-            connection_state.set_error(
-                "TUN: could not determine physical interface",
-                ErrorCode.UNKNOWN_ERROR,
-            )
-            return create_error_response(
-                ErrorCode.UNKNOWN_ERROR,
+            return await _fail_connect(
                 "TUN mode: could not get default route interface. Check network.",
+                ErrorCode.UNKNOWN_ERROR,
             )
+
+        # Proactive TUN Kill Switch arming: install XRAY_KILLSWITCH BEFORE
+        # starting the proxy core and BEFORE installing TUN routes (so
+        # XRAY_TUN_IPV6_BLOCK subsequently inserts at ip6tables OUTPUT 1 ahead
+        # of XRAY_KILLSWITCH for instant IPv6 REJECT failover).
+        proactive_ks = bool(tun_mode and kill_switch_pref.get("enabled", False))
+        armed_for_attempt = False
+        if proactive_ks:
+            ks_result = await kill_switch.activate(0)
+            if not ks_result.get("success"):
+                return await _fail_connect(
+                    ks_result.get("error", "Failed to arm kill switch"),
+                    ErrorCode.IPTABLES_FAILED,
+                )
+            armed_for_attempt = True
 
         config_file = manager.generate_config(config, tun_mode, outbound_if)
 
@@ -1697,8 +1845,9 @@ class Plugin:
                 "error", f"Failed to start {_core_name(manager)}"
             )
             error_code = result.get("errorCode", ErrorCode.PROCESS_FAILED)
-            connection_state.set_error(error_msg, error_code)
-            return create_error_response(error_code, error_msg)
+            return await _fail_connect(
+                error_msg, error_code, armed_for_attempt=armed_for_attempt
+            )
 
         # TUN: setup system routing + system proxy.
         if tun_mode:
@@ -1713,8 +1862,11 @@ class Plugin:
                     f"{route_result.get('error', 'Unknown')}. "
                     "Disable TUN mode to use SOCKS/HTTP proxy only."
                 )
-                connection_state.set_error(error_msg, ErrorCode.IPTABLES_FAILED)
-                return create_error_response(ErrorCode.IPTABLES_FAILED, error_msg)
+                return await _fail_connect(
+                    error_msg,
+                    ErrorCode.IPTABLES_FAILED,
+                    armed_for_attempt=armed_for_attempt,
+                )
 
             # Auto-enable System Proxy (gsettings for GTK/Qt apps)
             proxy_result = await system_proxy_manager.set_system_proxy(
@@ -1732,14 +1884,17 @@ class Plugin:
         process_id = result.get("processId")
         connection_state.set_connected(process_id, config_file, config)
 
-        # Deactivate kill switch if active (connection restored)
+        # Clear blocking UI flag on connect; keep XRAY_KILLSWITCH proactively
+        # armed in TUN mode or disarm it in non-TUN mode.
         kill_switch_pref = settings.getSetting("killSwitch", {})
         if kill_switch_pref.get("isActive", False):
-            await kill_switch.deactivate()
             kill_switch_pref["isActive"] = False
             kill_switch_pref["deactivatedAt"] = int(time.time())
             settings.setSetting("killSwitch", kill_switch_pref)
-            settings.commit()
+        if proactive_ks:
+            kill_switch.xray_process_id = process_id
+        elif was_blocked or kill_switch.is_active:
+            await kill_switch.deactivate()
 
         # Persist connection state
         settings.setSetting(
@@ -1758,7 +1913,7 @@ class Plugin:
             {"status": "connected", "processId": process_id}
         )
 
-    async def _disconnect_locked(self) -> Dict[str, Any]:
+    async def _disconnect_locked(self, keep_armed: bool = False) -> Dict[str, Any]:
         """Disconnect proxy core intentionally. Caller must hold ``_get_connection_lock()``."""
         connection_state = get_connection_state()
 
@@ -1779,7 +1934,7 @@ class Plugin:
 
         # TUN: remove route first, then stop the proxy core
         tun_pref = settings.getSetting("tunMode", {})
-        if tun_pref.get("enabled", False):
+        if tun_pref.get("enabled", False) or tun_manager.tun_interface is not None:
             await tun_manager.remove_system_route()
             await tun_manager.cleanup_tun_interface()
 
@@ -1790,9 +1945,17 @@ class Plugin:
                 f"cleanly: {result.get('error')}"
             )
 
+        kill_switch_pref = settings.getSetting("killSwitch", {})
+        if (
+            not keep_armed
+            and not kill_switch_pref.get("isActive", False)
+            and kill_switch.is_active
+        ):
+            # Disarm proactive TUN Kill Switch cleanly on intentional Disconnect.
+            await kill_switch.deactivate()
+
         connection_state.set_disconnected()
 
-        kill_switch_pref = settings.getSetting("killSwitch", {})
         final_status = (
             "blocked" if kill_switch_pref.get("isActive", False) else "disconnected"
         )
@@ -2073,37 +2236,63 @@ class Plugin:
         """
         Toggle kill switch preference.
 
-        Args:
-            enabled: True to enable, False to disable
-
-        Returns:
-            {
-                'success': bool,
-                'enabled': bool
-            }
+        When toggled ON during a live TUN connection, immediately arms
+        XRAY_KILLSWITCH and re-asserts XRAY_TUN_IPV6_BLOCK at ip6tables OUTPUT 1.
+        When toggled OFF during a live connection, disarms without stopping the
+        running proxy core.
         """
         async with self._get_connection_lock():
             try:
+                connection_state = get_connection_state()
+                tun_pref = settings.getSetting("tunMode", {})
                 kill_switch_pref = settings.getSetting("killSwitch", {})
-                kill_switch_pref["enabled"] = enabled
 
                 if enabled:
+                    if (
+                        connection_state.status == ConnectionStatus.CONNECTED
+                        and tun_pref.get("enabled", False)
+                    ):
+                        ks_res = await kill_switch.activate(
+                            connection_state.xray_process_id or 0
+                        )
+                        if not ks_res.get("success"):
+                            return create_error_response(
+                                ErrorCode.IPTABLES_FAILED,
+                                ks_res.get("error", "Failed to arm kill switch"),
+                            )
+                        await tun_manager.ensure_ipv6_block_first()
+                    kill_switch_pref["enabled"] = True
                     kill_switch_pref["lastEnabledAt"] = int(time.time())
                 else:
+                    kill_switch_pref["enabled"] = False
                     kill_switch_pref["lastDisabledAt"] = int(time.time())
-                    # Deactivate if currently active
-                    if kill_switch_pref.get("isActive", False):
-                        connection_state = get_connection_state()
+                    if (
+                        kill_switch_pref.get("isActive", False)
+                        or kill_switch.is_active
+                    ):
                         if connection_state.status != ConnectionStatus.CONNECTED:
                             await self._stop_supervisor()
                             await active_core_manager.stop()
-                        await kill_switch.deactivate()
+                        deact_res = await kill_switch.deactivate()
+                        if not deact_res.get("success"):
+                            return create_error_response(
+                                ErrorCode.IPTABLES_FAILED,
+                                deact_res.get(
+                                    "error", "Failed to deactivate kill switch"
+                                ),
+                            )
                         kill_switch_pref["isActive"] = False
                         kill_switch_pref["deactivatedAt"] = int(time.time())
 
-                        # Update connection state if blocked
                         if connection_state.status == ConnectionStatus.BLOCKED:
                             connection_state.set_disconnected()
+                            settings.setSetting(
+                                "connectionState",
+                                {
+                                    "status": "disconnected",
+                                    "disconnectedAt": int(time.time()),
+                                },
+                            )
 
                 settings.setSetting("killSwitch", kill_switch_pref)
                 settings.commit()
@@ -2117,33 +2306,43 @@ class Plugin:
 
     async def get_kill_switch_status(self) -> Dict[str, Any]:
         """
-        Get kill switch preference and active state.
+        Get kill switch preference, active-blocking state, and proactive-armed state.
 
         Returns:
             {
                 'enabled': bool,
-                'isActive': bool,  # Whether kill switch is currently blocking
-                'activatedAt': int | None  # When kill switch was activated
+                'isActive': bool,   # True ONLY when blocking user traffic (BLOCKED)
+                'armed': bool,      # True while proactively armed during CONNECTED TUN
+                'activatedAt': int | None
             }
         """
         try:
             kill_switch_pref = settings.getSetting("killSwitch", {})
-            enabled = kill_switch_pref.get("enabled", False)
-            is_active = kill_switch_pref.get("isActive", False)
+            enabled = bool(kill_switch_pref.get("enabled", False))
             activated_at = kill_switch_pref.get("activatedAt")
 
-            # Sync with actual kill switch state
-            kill_switch_status = kill_switch.get_status()
-            is_active = kill_switch_status.get("isActive", False) or is_active
+            connection_state = get_connection_state()
+            is_connected = connection_state.status == ConnectionStatus.CONNECTED
+            is_blocking = not is_connected and (
+                connection_state.status == ConnectionStatus.BLOCKED
+                or bool(kill_switch_pref.get("isActive", False))
+            )
+            is_armed = bool(kill_switch.is_active and is_connected)
 
             return {
                 "enabled": enabled,
-                "isActive": is_active,
-                "activatedAt": activated_at,
+                "isActive": is_blocking,
+                "armed": is_armed,
+                "activatedAt": activated_at if is_blocking else None,
             }
 
         except Exception as e:
-            return {"enabled": False, "isActive": False, "error": str(e)}
+            return {
+                "enabled": False,
+                "isActive": False,
+                "armed": False,
+                "error": str(e),
+            }
 
     async def deactivate_kill_switch(self) -> Dict[str, Any]:
         """
@@ -2165,15 +2364,24 @@ class Plugin:
                 connection_state = get_connection_state()
                 if connection_state.status == ConnectionStatus.CONNECTED:
                     # Supervisor already recovered to a live connection; keep
-                    # supervision intact and ensure no stale kill-switch flag.
+                    # supervision intact and clear any stale blocking flag
+                    # (preserving proactive TUN arming when enabled).
                     kill_switch_pref = settings.getSetting("killSwitch", {})
+                    tun_pref = settings.getSetting("tunMode", {})
+                    keep_proactive = bool(
+                        tun_pref.get("enabled", False)
+                        and kill_switch_pref.get("enabled", False)
+                    )
                     if kill_switch_pref.get("isActive", False):
-                        result = await kill_switch.deactivate()
-                        if not result.get("success"):
-                            return create_error_response(
-                                ErrorCode.IPTABLES_FAILED,
-                                result.get("error", "Failed to deactivate kill switch"),
-                            )
+                        if not keep_proactive:
+                            result = await kill_switch.deactivate()
+                            if not result.get("success"):
+                                return create_error_response(
+                                    ErrorCode.IPTABLES_FAILED,
+                                    result.get(
+                                        "error", "Failed to deactivate kill switch"
+                                    ),
+                                )
                         kill_switch_pref["isActive"] = False
                         kill_switch_pref["deactivatedAt"] = int(time.time())
                         settings.setSetting("killSwitch", kill_switch_pref)
@@ -2310,3 +2518,35 @@ class Plugin:
 
         except Exception as e:
             return {"enabled": False, "isActive": False, "error": str(e)}
+
+    # Subscription HWID Management (Issue #93)
+    async def get_hwid_status(self) -> Dict[str, Any]:
+        """Return whether pseudonymous HTTPS x-hwid is enabled and its value."""
+        try:
+            return create_success_response(ensure_hwid_settings(settings))
+        except Exception as e:
+            return create_error_response(
+                ErrorCode.UNKNOWN_ERROR, f"Failed to read HWID status: {str(e)}"
+            )
+
+    async def toggle_hwid(self, enabled: bool) -> Dict[str, Any]:
+        """Enable or disable attaching x-hwid to HTTPS subscription fetches."""
+        try:
+            if not isinstance(enabled, bool):
+                return create_error_response(
+                    ErrorCode.INVALID_CONFIG, "Expected boolean enabled flag"
+                )
+            return create_success_response(set_hwid_enabled(settings, enabled))
+        except Exception as e:
+            return create_error_response(
+                ErrorCode.UNKNOWN_ERROR, f"Failed to toggle HWID: {str(e)}"
+            )
+
+    async def regenerate_hwid(self) -> Dict[str, Any]:
+        """Generate and persist a fresh random 32-hex pseudonymous HWID."""
+        try:
+            return create_success_response(regenerate_subscription_hwid(settings))
+        except Exception as e:
+            return create_error_response(
+                ErrorCode.UNKNOWN_ERROR, f"Failed to regenerate HWID: {str(e)}"
+            )

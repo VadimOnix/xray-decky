@@ -98,7 +98,15 @@ export interface ToggleKillSwitchResponse {
 export interface KillSwitchStatusResponse {
   enabled: boolean;
   isActive: boolean;
+  armed?: boolean;
   activatedAt?: number;
+}
+
+export interface HwidStatusResponse {
+  success?: boolean;
+  enabled: boolean;
+  hwid: string;
+  error?: string;
 }
 
 export interface DeactivateKillSwitchResponse {
@@ -254,3 +262,6 @@ export const testProfilesLatency = callable<[profileId?: string], TestLatencyRes
   'test_profiles_latency'
 );
 export const getTrafficStats = callable<[], TrafficStatsResponse>('get_traffic_stats');
+export const getHwidStatus = callable<[], HwidStatusResponse>('get_hwid_status');
+export const toggleHwid = callable<[enabled: boolean], HwidStatusResponse>('toggle_hwid');
+export const regenerateHwid = callable<[], HwidStatusResponse>('regenerate_hwid');
