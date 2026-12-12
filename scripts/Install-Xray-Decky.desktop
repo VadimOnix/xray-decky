@@ -2,7 +2,7 @@
 Type=Application
 Name=Install Xray Decky Plugin
 Comment=One-click install of Xray Decky plugin for Decky Loader
-Exec=bash -c 'curl -sSL https://raw.githubusercontent.com/VadimOnix/xray-decky/master/scripts/install-xray-decky.sh | bash'
+Exec=bash -c 'f=$(mktemp); cleanup() { rm -f -- "$f"; }; trap cleanup EXIT; if curl -fsSL --retry 3 --connect-timeout 15 --max-time 60 https://raw.githubusercontent.com/VadimOnix/xray-decky/master/scripts/install-xray-decky.sh -o "$f"; then bash "$f"; else echo "Failed to download installer." >&2; fi; echo ""; read -rp "Press Enter to close..." _'
 Icon=utilities-terminal
 Terminal=true
 Categories=Utility;
