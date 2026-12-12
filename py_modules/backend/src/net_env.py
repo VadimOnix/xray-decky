@@ -105,9 +105,7 @@ _IPTABLES_UNAVAILABLE_PHRASES = (
     "protocol not supported",
     "address family not supported",
     "operation not supported",
-    "no chain/target/match",
     "could not load",
-    "extension",
 )
 
 

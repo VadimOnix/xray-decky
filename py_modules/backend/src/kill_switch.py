@@ -92,12 +92,19 @@ class KillSwitch:
         if not required and not ipv6_available():
             return None
 
-        # Probe for binary / table support first so disabled IPv6 skips cleanly.
-        rc, err = await self._run(cmd, ["-F", CHAIN])
-        if is_iptables_unavailable(rc, err):
-            return None if not required else (err or f"{cmd} unavailable")
+        # Probe the built-in OUTPUT chain so missing custom CHAIN never looks
+        # like an unavailable binary/table/family.
+        rc, err = await self._run(cmd, ["-S", "OUTPUT"])
+        if rc != 0:
+            if not required and is_iptables_unavailable(rc, err):
+                return None
+            return err or f"{cmd} unavailable"
 
-        await self._run(cmd, ["-N", CHAIN])
+        rc, err = await self._run(cmd, ["-N", CHAIN])
+        if rc != 0 and "already exists" not in err.lower():
+            if not required and is_iptables_unavailable(rc, err):
+                return None
+            return err or f"{cmd} -N {CHAIN} failed"
         rc, err = await self._run(cmd, ["-F", CHAIN])
         if rc != 0:
             if not required and is_iptables_unavailable(rc, err):

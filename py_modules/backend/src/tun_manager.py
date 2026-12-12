@@ -250,15 +250,21 @@ class TUNManager:
         if not ipv6_available():
             return None
 
-        rc, err = await run_iptables(_IPV6, ["-F", TUN_IPV6_CHAIN])
-        if is_iptables_unavailable(rc, err):
-            print(
-                "Xray Decky Plugin: ip6tables unavailable; skipping TUN IPv6 block"
-            )
-            return None
+        rc, err = await run_iptables(_IPV6, ["-S", "OUTPUT"])
+        if rc != 0:
+            if is_iptables_unavailable(rc, err):
+                print(
+                    "Xray Decky Plugin: ip6tables unavailable; skipping TUN IPv6 block"
+                )
+                return None
+            return err or "ip6tables -S OUTPUT failed"
 
         await self._remove_ipv6_block()
-        await run_iptables(_IPV6, ["-N", TUN_IPV6_CHAIN])
+        rc, err = await run_iptables(_IPV6, ["-N", TUN_IPV6_CHAIN])
+        if rc != 0 and "already exists" not in err.lower():
+            if is_iptables_unavailable(rc, err):
+                return None
+            return err or f"ip6tables -N {TUN_IPV6_CHAIN} failed"
         rc, err = await run_iptables(_IPV6, ["-F", TUN_IPV6_CHAIN])
         if rc != 0:
             if is_iptables_unavailable(rc, err):
@@ -359,16 +365,25 @@ class TUNManager:
         Gracefully skips if iptable_nat is unavailable (in-core DNS hijack and
         XRAY_KILLSWITCH port-53 DROP provide defense-in-depth).
         """
-        rc, err = await run_iptables(_IPV4, ["-t", "nat", "-F", TUN_DNS_CHAIN])
-        if is_iptables_unavailable(rc, err):
-            print(
-                "Xray Decky Plugin: iptables nat table unavailable; "
-                "skipping OS-level TUN DNS redirect"
-            )
+        rc, err = await run_iptables(_IPV4, ["-t", "nat", "-S", "OUTPUT"])
+        if rc != 0:
+            if is_iptables_unavailable(rc, err):
+                print(
+                    "Xray Decky Plugin: iptables nat table unavailable; "
+                    "skipping OS-level TUN DNS redirect"
+                )
+            else:
+                print(
+                    f"Xray Decky Plugin: TUN DNS redirect probe warning: {err.strip()}"
+                )
             return
 
         await self._remove_dns_redirect()
-        await run_iptables(_IPV4, ["-t", "nat", "-N", TUN_DNS_CHAIN])
+        rc, err = await run_iptables(_IPV4, ["-t", "nat", "-N", TUN_DNS_CHAIN])
+        if rc != 0 and "already exists" not in err.lower():
+            if not is_iptables_unavailable(rc, err):
+                print(f"Xray Decky Plugin: TUN DNS redirect setup warning: {err.strip()}")
+            return
         rc, err = await run_iptables(_IPV4, ["-t", "nat", "-F", TUN_DNS_CHAIN])
         if rc != 0:
             await self._remove_dns_redirect()

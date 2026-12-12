@@ -198,9 +198,17 @@ def test_is_iptables_unavailable_handles_legacy_and_nft():
     assert net_env.is_iptables_unavailable(
         1, "iptables: can't initialize iptables table `nat'"
     ) is True
+    # Missing custom chain (-F/-C on nonexistent chain) must NEVER be misread
+    # as an unavailable table/family!
+    assert net_env.is_iptables_unavailable(
+        1, "iptables: No chain/target/match by that name."
+    ) is False
     assert net_env.is_iptables_unavailable(
         1, "ip6tables: No chain/target/match by that name."
-    ) is True
+    ) is False
+    assert net_env.is_iptables_unavailable(
+        1, "ip6tables v1.8.10: Couldn't load match `mark': unknown extension"
+    ) is False
     assert net_env.is_iptables_unavailable(0, "") is False
     assert net_env.is_iptables_unavailable(1, "Permission denied") is False
 
