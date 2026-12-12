@@ -7,12 +7,20 @@ Generates xray-core configuration files from VLESSConfig.
 
 import asyncio
 import os
-from typing import Dict, Any, Optional
+from typing import Any, Dict, List, Optional
 
 from .core_process import (
     PipeDrainer,
     remove_config_file,
     write_private_config,
+)
+from .net_env import (
+    PROXY_FWMARK,
+    TUN_DNS_SECONDARY,
+    TUN_DNS_TARGET,
+    TUN_INTERFACE,
+    is_ip_literal,
+    system_bootstrap_dns,
 )
 from .stats import API_PORT
 
@@ -232,9 +240,17 @@ class XrayManager:
                 reality_settings["spiderX"] = reality_config["spiderX"]
             stream["realitySettings"] = reality_settings
 
-        # TUN mode: bind proxy outbound to physical interface to bypass routing (avoid loop)
+        needs_dns = bool(tun_mode or not is_ip_literal(address))
+
+        # Always mark proxy outbound with PROXY_FWMARK so it escapes
+        # XRAY_KILLSWITCH and XRAY_TUN_IPV6_BLOCK; in TUN mode also bind to the
+        # physical interface to avoid routing loops.
+        proxy_sockopt: Dict[str, Any] = {"mark": PROXY_FWMARK}
         if tun_mode and outbound_interface:
-            stream["sockopt"] = {"interface": outbound_interface}
+            proxy_sockopt["interface"] = outbound_interface
+        if needs_dns:
+            proxy_sockopt["domainStrategy"] = "UseIP"
+        stream["sockopt"] = proxy_sockopt
 
         # Build outbound configuration (tag "proxy" for routing)
         outbound = {
@@ -244,41 +260,119 @@ class XrayManager:
             "streamSettings": stream,
         }
 
-        # Direct outbound for bypassing (private/LAN IPs - geoip:private)
+        # Direct outbound for bypassing (private/LAN IPs - geoip:private).
+        # Bind to the physical interface in TUN mode (without fwmark) so
+        # off-subnet private CIDRs do not loop back into xray0.
+        direct_sockopt: Dict[str, Any] = {"domainStrategy": "UseIP"}
+        if tun_mode and outbound_interface:
+            direct_sockopt["interface"] = outbound_interface
         direct_outbound = {
             "protocol": "freedom",
             "settings": {},
-            "streamSettings": {"sockopt": {"domainStrategy": "UseIP"}},
+            "streamSettings": {"sockopt": direct_sockopt},
             "tag": "direct",
         }
+
+        outbounds: List[Dict[str, Any]] = [outbound, direct_outbound]
+        if needs_dns:
+            bootstrap_sockopt: Dict[str, Any] = {"mark": PROXY_FWMARK}
+            if tun_mode and outbound_interface:
+                bootstrap_sockopt["interface"] = outbound_interface
+            outbounds.append(
+                {
+                    "protocol": "freedom",
+                    "settings": {},
+                    "streamSettings": {"sockopt": bootstrap_sockopt},
+                    "tag": "bootstrap",
+                }
+            )
+        if tun_mode:
+            outbounds.append({"protocol": "dns", "tag": "dns-out"})
 
         # Sniffing restores the destination domain so domain-based routing
         # rules work for transparently redirected traffic.
         sniffing = {"enabled": True, "destOverride": ["http", "tls", "quic"]}
 
         # Build complete config
-        config = {
+        config: Dict[str, Any] = {
             "log": {"loglevel": "warning"},
             "inbounds": [],
-            "outbounds": [outbound, direct_outbound],
+            "outbounds": outbounds,
         }
 
-        # Routing: private/LAN IPs bypass via direct; everything else falls
-        # through to the first outbound (proxy).
+        if needs_dns:
+            dns_servers: List[Dict[str, Any]] = []
+            if address and not is_ip_literal(address):
+                for bs_ip in system_bootstrap_dns()[:2]:
+                    dns_servers.append(
+                        {
+                            "address": bs_ip,
+                            "domains": [f"full:{address}"],
+                            "skipFallback": True,
+                            "tag": "dns-direct",
+                        }
+                    )
+            dns_servers.append({"address": TUN_DNS_TARGET, "tag": "dns-proxy"})
+            dns_servers.append({"address": TUN_DNS_SECONDARY, "tag": "dns-proxy"})
+            config["dns"] = {"servers": dns_servers}
+
+        # Routing: stats API -> internal DNS -> TUN port-53 rules -> private/LAN
+        # bypass -> TUN catch-all -> SOCKS/HTTP.
         # Requires geoip.dat alongside the xray-core binary (shipped in release).
-        routing_rules = [
-            # Stats API traffic must be matched before the private-IP bypass
-            # (its destination is 127.0.0.1).
+        routing_rules: List[Dict[str, Any]] = [
             {"type": "field", "inboundTag": ["api"], "outboundTag": "api"},
-            # Bypass private/LAN IPs (127.x, 10.x, 192.168.x, etc.)
-            {"type": "field", "ip": ["geoip:private"], "outboundTag": "direct"},
-            # SOCKS/HTTP inbound traffic goes through proxy
+        ]
+        if needs_dns:
+            routing_rules.extend(
+                [
+                    {
+                        "type": "field",
+                        "inboundTag": ["dns-direct"],
+                        "outboundTag": "bootstrap",
+                    },
+                    {
+                        "type": "field",
+                        "inboundTag": ["dns-proxy"],
+                        "outboundTag": "proxy",
+                    },
+                ]
+            )
+        if tun_mode:
+            routing_rules.extend(
+                [
+                    # Intercept private-IP DNS before geoip:private -> direct so
+                    # off-subnet private resolvers cannot leak or be sent raw to VPS.
+                    {
+                        "type": "field",
+                        "inboundTag": ["tun"],
+                        "port": 53,
+                        "ip": ["geoip:private"],
+                        "outboundTag": "dns-out",
+                    },
+                    # Forward public-IP (and nat/OUTPUT-DNATed) port-53 queries
+                    # transparently through the proxy (preserves A/AAAA/SRV/TXT/DNSSEC).
+                    {
+                        "type": "field",
+                        "inboundTag": ["tun"],
+                        "port": 53,
+                        "outboundTag": "proxy",
+                    },
+                ]
+            )
+        routing_rules.append(
+            {"type": "field", "ip": ["geoip:private"], "outboundTag": "direct"}
+        )
+        if tun_mode:
+            routing_rules.append(
+                {"type": "field", "inboundTag": ["tun"], "outboundTag": "proxy"}
+            )
+        routing_rules.append(
             {
                 "type": "field",
                 "inboundTag": ["socks", "http"],
                 "outboundTag": "proxy",
-            },
-        ]
+            }
+        )
         config["routing"] = {
             "domainStrategy": "IPIfNonMatch",
             "rules": routing_rules,
@@ -328,19 +422,8 @@ class XrayManager:
             }
         )
 
-        # Add TUN mode configuration if enabled
+        # Add TUN inbound if enabled
         if tun_mode:
-            # TUN traffic goes through the proxy — but only AFTER the
-            # private-IP bypass above. Rules are first-match: with the TUN
-            # rule in front of it, LAN traffic and DNS queries to the home
-            # router would be sent into the tunnel and die, killing all
-            # connectivity while connected (the original v1 TUN bug,
-            # reintroduced when the stats API rule bumped this insert index).
-            routing_rules.insert(
-                2,
-                {"type": "field", "inboundTag": ["tun"], "outboundTag": "proxy"},
-            )
-
             # TUN inbound — supported since xray-core v26.1.23.
             # Explicitly set settings.name = "xray0" because xray-core v26.9.9+
             # otherwise allocates a random utun* name via GetAvailableTunName().
@@ -348,7 +431,7 @@ class XrayManager:
             config["inbounds"].append(
                 {
                     "protocol": "tun",
-                    "settings": {"name": "xray0"},
+                    "settings": {"name": TUN_INTERFACE},
                     "sniffing": sniffing,
                     "tag": "tun",
                 }

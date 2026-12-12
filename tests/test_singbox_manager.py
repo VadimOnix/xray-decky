@@ -77,7 +77,10 @@ def test_tuic_outbound():
     assert proxy["tls"]["alpn"] == ["h3"]
 
 
-def test_default_inbounds_and_route():
+def test_default_inbounds_and_route(monkeypatch):
+    monkeypatch.setattr(
+        "backend.src.singbox_manager.system_bootstrap_dns", lambda: ["192.168.1.1"]
+    )
     config = build_singbox_config(_hysteria2())
     inbound_ports = {
         i["type"]: i.get("listen_port") for i in config["inbounds"]
@@ -87,24 +90,76 @@ def test_default_inbounds_and_route():
     assert all(i["type"] != "tun" for i in config["inbounds"])
     tags = [o["tag"] for o in config["outbounds"]]
     assert tags == ["proxy", "direct"]
+    assert _proxy(config)["routing_mark"] == 0x5852
+    direct = next(o for o in config["outbounds"] if o["tag"] == "direct")
+    assert "routing_mark" not in direct
     assert config["route"]["final"] == "proxy"
-    assert config["route"]["rules"][0] == {
-        "ip_is_private": True,
-        "outbound": "direct",
+    assert config["route"]["default_domain_resolver"] == "dns-direct"
+    assert config["route"]["rules"] == [{"ip_is_private": True, "outbound": "direct"}]
+    assert config["dns"] == {
+        "servers": [
+            {
+                "type": "udp",
+                "tag": "dns-direct",
+                "server": "192.168.1.1",
+                "routing_mark": 0x5852,
+            }
+        ],
+        "final": "dns-direct",
     }
 
 
-def test_tun_mode_adds_inbound_and_binds_interface():
+def test_ip_literal_non_tun_omits_dns_and_marks_proxy():
+    config = build_singbox_config(_hysteria2(address="1.2.3.4"))
+    assert _proxy(config)["routing_mark"] == 0x5852
+    assert "dns" not in config
+    assert "default_domain_resolver" not in config["route"]
+
+
+def test_tun_mode_adds_inbound_binds_interfaces_and_protects_dns(monkeypatch):
+    monkeypatch.setattr(
+        "backend.src.singbox_manager.system_bootstrap_dns", lambda: ["192.168.1.1"]
+    )
     config = build_singbox_config(
         _hysteria2(), tun_mode=True, outbound_interface="wlan0"
     )
     tun = next(i for i in config["inbounds"] if i["type"] == "tun")
     assert tun["interface_name"] == "xray0"
     assert tun["auto_route"] is False
-    # An explicit address is required for the interface to come up so the
-    # external default-route setup can succeed.
     assert tun["address"] == ["172.19.0.1/30"]
-    assert _proxy(config)["bind_interface"] == "wlan0"
+
+    proxy = _proxy(config)
+    assert proxy["bind_interface"] == "wlan0"
+    assert proxy["routing_mark"] == 0x5852
+
+    direct = next(o for o in config["outbounds"] if o["tag"] == "direct")
+    assert direct["bind_interface"] == "wlan0"
+    assert "routing_mark" not in direct
+
+    assert config["dns"] == {
+        "servers": [
+            {
+                "type": "udp",
+                "tag": "dns-direct",
+                "server": "192.168.1.1",
+                "routing_mark": 0x5852,
+                "bind_interface": "wlan0",
+            },
+            {
+                "type": "udp",
+                "tag": "dns-remote",
+                "server": "1.1.1.1",
+                "detour": "proxy",
+            },
+        ],
+        "final": "dns-remote",
+    }
+    assert config["route"]["default_domain_resolver"] == "dns-direct"
+    assert config["route"]["rules"] == [
+        {"inbound": ["tun-in"], "port": 53, "ip_is_private": True, "action": "hijack-dns"},
+        {"inbound": ["tun-in"], "port": 53, "outbound": "proxy"},
+        {"ip_is_private": True, "outbound": "direct"},
+    ]
 
 
 def test_unsupported_protocol_raises():

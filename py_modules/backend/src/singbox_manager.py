@@ -13,17 +13,23 @@ through the same start/stop/is_running surface.
 
 import asyncio
 import os
-from typing import Any, Dict, Optional
+from typing import Any, Dict, List, Optional
 
 from .core_process import (
     PipeDrainer,
     remove_config_file,
     write_private_config,
 )
+from .net_env import (
+    PROXY_FWMARK,
+    TUN_DNS_TARGET,
+    TUN_INTERFACE,
+    is_ip_literal,
+    system_bootstrap_dns,
+)
 
 SOCKS_PORT = 10808
 HTTP_PORT = 10809
-TUN_INTERFACE = "xray0"
 
 
 def _tls_block(profile: Dict[str, Any]) -> Dict[str, Any]:
@@ -92,17 +98,22 @@ def build_singbox_config(
     Args:
         profile: Parsed profile with ``core == "sing-box"``.
         tun_mode: Whether to add the TUN inbound (system-wide routing).
-        outbound_interface: Physical interface to bind the proxy outbound to
-            in TUN mode, so proxy traffic bypasses the tunnel (avoids a loop).
+        outbound_interface: Physical interface to bind proxy & direct outbounds
+            to in TUN mode, so traffic bypasses the tunnel (avoids loops).
 
     Returns:
         sing-box configuration dictionary.
     """
     proxy = _proxy_outbound(profile)
+    proxy["routing_mark"] = PROXY_FWMARK
     if tun_mode and outbound_interface:
         proxy["bind_interface"] = outbound_interface
 
-    inbounds = [
+    direct: Dict[str, Any] = {"type": "direct", "tag": "direct"}
+    if tun_mode and outbound_interface:
+        direct["bind_interface"] = outbound_interface
+
+    inbounds: List[Dict[str, Any]] = [
         {
             "type": "socks",
             "tag": "socks-in",
@@ -133,19 +144,65 @@ def build_singbox_config(
             }
         )
 
+    route_rules: List[Dict[str, Any]] = []
+    if tun_mode:
+        route_rules.extend(
+            [
+                {
+                    "inbound": ["tun-in"],
+                    "port": 53,
+                    "ip_is_private": True,
+                    "action": "hijack-dns",
+                },
+                {
+                    "inbound": ["tun-in"],
+                    "port": 53,
+                    "outbound": "proxy",
+                },
+            ]
+        )
+    route_rules.append({"ip_is_private": True, "outbound": "direct"})
+
+    route: Dict[str, Any] = {
+        "rules": route_rules,
+        "final": "proxy",
+    }
+
     config: Dict[str, Any] = {
         "log": {"level": "warn"},
         "inbounds": inbounds,
-        "outbounds": [
-            proxy,
-            {"type": "direct", "tag": "direct"},
-        ],
-        "route": {
-            # Private/LAN IPs bypass the proxy; everything else goes to proxy.
-            "rules": [{"ip_is_private": True, "outbound": "direct"}],
-            "final": "proxy",
-        },
+        "outbounds": [proxy, direct],
+        "route": route,
     }
+
+    address = profile.get("address")
+    needs_dns = bool(tun_mode or not is_ip_literal(address))
+    if needs_dns:
+        bootstrap_ip = system_bootstrap_dns()[0]
+        dns_direct: Dict[str, Any] = {
+            "type": "udp",
+            "tag": "dns-direct",
+            "server": bootstrap_ip,
+            "routing_mark": PROXY_FWMARK,
+        }
+        if tun_mode and outbound_interface:
+            dns_direct["bind_interface"] = outbound_interface
+        dns_servers: List[Dict[str, Any]] = [dns_direct]
+        if tun_mode:
+            dns_servers.append(
+                {
+                    "type": "udp",
+                    "tag": "dns-remote",
+                    "server": TUN_DNS_TARGET,
+                    "detour": "proxy",
+                }
+            )
+        config["dns"] = {
+            "servers": dns_servers,
+            "final": "dns-remote" if tun_mode else "dns-direct",
+        }
+        route["default_domain_resolver"] = "dns-direct"
+
     return config
 
 
